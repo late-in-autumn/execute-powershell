@@ -112,9 +112,9 @@ describe("execute_powershell permission assert", () => {
       });
 
       const baseSpawn = setupSpawnMock({ stdout: "Executed" });
-      restoreSpawn = mockBunSpawn(() => {
+      restoreSpawn = mockBunSpawn((spawnArgs: any) => {
         order.push("spawn");
-        return baseSpawn();
+        return baseSpawn(spawnArgs);
       });
 
       const result = await tool.execute(
@@ -122,7 +122,11 @@ describe("execute_powershell permission assert", () => {
         context
       );
 
-      expect(order).toEqual(["assert", "spawn"]);
+      // The permission assert happens before any process is spawned. The only
+      // spawns are the cached version probe and the single wrapper process
+      // (the AST pre-check runs in-process, so there is no validator spawn).
+      expect(order[0]).toBe("assert");
+      expect(order.slice(1)).toEqual(["spawn", "spawn"]);
       expect(asserts).toHaveLength(1);
       expect(asserts[0].action).toBe("execute_powershell");
       expect(asserts[0].resources).toEqual(["Get-Process"]);

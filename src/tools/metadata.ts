@@ -14,8 +14,12 @@ export interface PowerShellMetadata {
   exitCode: number;
   /** How the execution ended: "exit" (normal), "timeout", or "abort" */
   endedBy: "exit" | "timeout" | "abort";
-  /** Shell identifier (e.g., "powershell", "pwsh") */
+  /** Shell identifier ("pwsh") */
   shell: string;
+  /** PowerShell version reported by the executable, e.g. "7.4.6" */
+  version?: string;
+  /** Execution mode: one-shot process per call, or a pooled persistent session */
+  mode?: "oneshot" | "persistent";
   /** Resolved absolute path of the working directory */
   resolvedWorkdir: string;
   /** Timeout in milliseconds */
@@ -63,6 +67,10 @@ export function parseMetadataFooter(text: string): PowerShellMetadata | null {
       typeof parsed.exitCode !== "number" ||
       !["exit", "timeout", "abort"].includes(parsed.endedBy) ||
       typeof parsed.shell !== "string" ||
+      (parsed.version !== undefined && typeof parsed.version !== "string") ||
+      (parsed.mode !== undefined &&
+        parsed.mode !== "oneshot" &&
+        parsed.mode !== "persistent") ||
       typeof parsed.resolvedWorkdir !== "string" ||
       typeof parsed.timeoutMs !== "number" ||
       typeof parsed.durationMs !== "number" ||

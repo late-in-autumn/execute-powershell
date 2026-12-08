@@ -16,14 +16,58 @@ Add the plugin to your OpenCode configuration. OpenCode expects the `plugin` key
 }
 ```
 
+### Requirements: PowerShell 7.4+ (pwsh)
+
+The plugin requires **PowerShell 7.4 or newer** (`pwsh`). Windows PowerShell 5.1 (`powershell.exe`) is no longer used or supported. The executable is resolved in this order:
+
+1. the `powershellPath` plugin option,
+2. the `EXECUTE_POWERSHELL_EXE` environment variable,
+3. `pwsh` on `PATH`.
+
+The override exists for setups where `pwsh` is not on `PATH`, e.g. the Windows Store App Execution Alias (`%LOCALAPPDATA%\Microsoft\WindowsApps\pwsh.exe`). The running version is probed once per binary and enforced to be >= 7.4.
+
+```json
+{
+  "plugin": ["@ordis_co_th/execute-powershell@1.0.5"],
+  "options": {
+    "execute-powershell": {
+      "powershellPath": "C:\\Users\\you\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe"
+    }
+  }
+}
+```
+
 ### Tool
 
 Once registered, the plugin provides one tool: `execute_powershell`.
 
 - Required params: `command`, `description`
 - Optional params: `timeout_ms`, `workdir`
-- `timeout_ms` default: `120000` (2 minutes)
+- `timeout_ms` default: `120000` (2 minutes; `0` disables the timeout)
 - `workdir` default: current OpenCode directory (`context.directory`)
+
+The tool runs PowerShell 7 semantics only — no Bash syntax, no GNU flags, no Unix aliases (`ls`/`cat`/`rm` do not exist as such; use `Get-ChildItem`/`Get-Content`/`Remove-Item`). A fixed trusted wrapper is launched with `-NoProfile -NonInteractive -ExecutionPolicy Bypass -EncodedCommand` (Base64 UTF-16LE of a small bootstrap that inflates the compressed wrapper in memory; scripts too large for argv fall back to a `-File` temp file written with exclusive-create). The command text itself is sent on **stdin**, so quoting and Unicode survive verbatim, no shell layer re-interprets it, and the command never appears in argv or process listings. A fail-fast prologue is active on every call: `$ErrorActionPreference = 'Stop'` and `$PSNativeCommandUseErrorActionPreference = $true` (7.4+), so the first error or native non-zero exit code stops the script and the call returns a non-zero `exitCode`. Console and `$OutputEncoding` are pinned to UTF-8 (no BOM), so internationalized output round-trips correctly.
+
+### AST Pre-Check (zero extra spawns)
+
+Before any command runs, it is parsed **in the same `pwsh` process that will run it** with PowerShell's own parser (`[System.Management.Automation.Language.Parser]::ParseInput` — a pure parser that never evaluates the script), and only then executed via `[scriptblock]::Create($cmd).Invoke()`. There is no separate validation process: the only auxiliary spawn is the version probe, cached once per binary. This replaces fragile string-prefix matching, which aliases (`ri`, `del`, `iex`), multi-line scripts or variable indirection can bypass. The check fails closed and blocks:
+
+- parse errors;
+- case-insensitive assignment to read-only automatic variables (`$HOME`, `$PID`, `$Host`, `$Args`, `$Input`), including via `Set-Variable`/`Set-Item`/`New-Variable -Name`;
+- disk-level cmdlets (`Format-Volume`, `Clear-Disk`, `Initialize-Disk`, `Remove-Partition`, ...) — always blocked;
+- destructive cmdlets **or their aliases** (resolved against an alias snapshot taken before any user code runs, so `ri`/`rm`/`del`/`erase`/`rd` count as `Remove-Item`; aliases added by `Set-Alias` inside the same script and `$c = 'Remove-Item'; & $c ...` indirection are tracked too):
+  - combined with a suppressed `-ErrorAction` (`SilentlyContinue`, `Ignore`, `0`, prefix spellings like `-ErrorA`, an unresolvable value, or `$ErrorActionPreference` set to a suppressing value earlier in the script) → `destructive-suppressed`;
+  - targeting paths outside the resolved workdir boundary → `destructive-external-path`. Paths are resolved against the **live tracked location** (the spawn workdir, updated by constant `Set-Location`/`cd`/`pushd` in the script; in persistent mode the live `$PWD` is passed per command), with `~` mapped to the real `$HOME`, drive-relative `C:file` treated fail-safe, non-filesystem provider paths (`HKLM:\...`) always flagged, and junctions/symlinks resolved best-effort via .NET `LinkTarget`;
+  - with a path argument that cannot be resolved statically (variables, subexpressions) → `destructive-unresolvable-path` (fail closed);
+- dynamic execution that a static scan cannot see through: `Invoke-Expression` of a non-constant string, external shells (`cmd`, `bash`, `wsl`, `powershell`, `pwsh`, ...) running destructive verbs against out-of-boundary paths, and direct .NET `[System.IO.File|Directory]::Delete(...)` calls. Constant payloads (`iex '...'`, `pwsh -c '...'`, invoked `*.ps1` files inside the boundary) are parsed and scanned recursively.
+
+On violation the wrapper writes a random-marked `<mark>AST_BLOCKED__<json>` line to stderr and exits 99 **without executing the command**; the tool surfaces the violations as a blocked result (`exitCode: -1`). The marker is a random per-call value that is scrubbed from the environment and from the wrapper scope before user code runs, so user output cannot forge it, and a validator crash is reported as a `check-failed` violation (fail closed). The persistent-session host runs the same check per command block, so persistent mode also needs no extra spawn.
+
+Disable with `"astValidation": false` in the plugin options (not recommended).
+
+### Persistent Sessions (optional)
+
+By default each call spawns a fresh `pwsh` process. Set `"persistentSessions": true` (or `EXECUTE_POWERSHELL_PERSISTENT_SESSIONS=1`) to keep a pool of long-lived `pwsh` processes keyed by session+workdir, so variables, functions and the current directory persist between calls. Commands are framed on stdin with a random per-session sentinel plus a random per-command terminator; every stdout/stderr sentinel embeds that terminator, so a command running in the session (which can read the sentinel variable) still cannot forge a frame boundary. The host captures all validation configuration once at startup into `Constant` variables and scrubs the `EP_*` env vars, so a command cannot disable the AST check, widen the boundary, or shadow the validator for later commands. A timeout or abort terminates the whole process tree and evicts the session; idle sessions are reaped after 10 minutes, sessions with an in-flight command are never LRU-evicted, and all sessions are killed when the plugin unloads. Note that in persistent mode a command must not read stdin (stdin is the command channel).
 
 ### Example Tool Call
 
@@ -82,7 +126,9 @@ Long output is truncated using OpenCode-compatible defaults (`2000` lines or `50
 Metadata fields:
 - `exitCode`
 - `endedBy` (`exit`, `timeout`, or `abort`)
-- `shell` (`pwsh`, `powershell`, or `unknown`)
+- `shell` (`pwsh`, or `unknown` before resolution)
+- `version` (optional, reported PowerShell version, e.g. `7.4.6`)
+- `mode` (`oneshot` or `persistent`)
 - `resolvedWorkdir`
 - `timeoutMs`
 - `durationMs`
@@ -91,9 +137,29 @@ Metadata fields:
 
 ### Platform and Security Notes
 
-- Intended for Windows PowerShell command execution.
-- Permission checks run before execution.
-- For safer defaults, deny high-risk command patterns such as `Invoke-Expression*` and `Remove-Item*`.
+- Requires Windows (or any OS with `pwsh` 7.4+) and PowerShell 7.4+; enforced at runtime.
+- Permission checks run before execution, and the AST pre-check runs in-process before any user code.
+- For safer defaults, deny high-risk command patterns such as `Invoke-Expression*` and `Remove-Item*`; the AST pre-check additionally blocks destructive cmdlets/aliases combined with a suppressed `-ErrorAction`, disk-level cmdlets, provider paths, and any destructive target outside the workdir boundary (resolved against the live location, with junction resolution).
+- Collected output is capped in memory (8 MiB) before the display truncation applies, so a command that prints gigabytes cannot exhaust the host process.
+- Known residual limits: the AST check is static — non-constant dynamic input (e.g. `Remove-Item $dynamic`) is blocked fail-closed, but genuinely dynamic *legitimate* use needs `"astValidation": false` or permission rules; the string-prefix permission layer remains the first line of defense.
+
+### Plugin Options
+
+```json
+{
+  "plugin": ["@ordis_co_th/execute-powershell@1.0.5"],
+  "options": {
+    "execute-powershell": {
+      "powershellPath": "C:\\path\\to\\pwsh.exe",
+      "persistentSessions": false,
+      "astValidation": true,
+      "rememberExternalApprovals": true
+    }
+  }
+}
+```
+
+Environment variables: `EXECUTE_POWERSHELL_EXE` (binary override), `EXECUTE_POWERSHELL_PERSISTENT_SESSIONS=1` (enable persistent sessions).
 
 ## Development
 

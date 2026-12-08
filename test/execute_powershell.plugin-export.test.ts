@@ -1,5 +1,6 @@
 import { describe, it, expect } from "bun:test";
 import defaultExport, { ExecutePowerShellPlugin } from "../src/index";
+import { EXECUTE_POWERSHELL_DESCRIPTION } from "../src/tools/execute_powershell.js";
 
 describe("plugin export", () => {
   it("default-exports the plugin definition", () => {
@@ -58,7 +59,7 @@ describe("plugin export", () => {
     ]);
 
     const executePowerShell = added[0];
-    expect(executePowerShell.description).toBe("Execute PowerShell commands on Windows");
+    expect(executePowerShell.description).toBe(EXECUTE_POWERSHELL_DESCRIPTION);
     expect(typeof executePowerShell.execute).toBe("function");
   });
 

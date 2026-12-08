@@ -111,6 +111,8 @@ describe("execute_powershell Windows Integration", () => {
 
     it("captures various non-zero exit codes", async () => {
       const exitCodes = [1, 2, 5, 255];
+      // Each call spawns a version probe (cached), an AST pre-check process
+      // and the command process, so allow generous time per iteration.
 
       for (const expectedCode of exitCodes) {
         const { tool, context } = createTool();
@@ -128,7 +130,7 @@ describe("execute_powershell Windows Integration", () => {
         expect(metadata).not.toBeNull();
         expect(metadata?.exitCode).toBe(expectedCode);
       }
-    });
+    }, 60000);
   });
 
   describe("missing executable error", () => {

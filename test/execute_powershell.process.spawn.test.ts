@@ -1,14 +1,9 @@
 import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
-import { spawnPowerShell, SpawnPowerShellOptions, buildPowerShellCommand } from "../src/tools/process.js";
 
-// Type for the mocked subprocess return value
-type MockSubprocess = {
-  stdout: ReadableStream<Uint8Array>;
-  stderr: ReadableStream<Uint8Array>;
-  stdin: { write: (data: Uint8Array) => void };
-  exited: Promise<number>;
-  pid: number;
-};
+import { spawnPowerShell, SpawnPowerShellOptions, buildPowerShellCommand } from "../src/tools/process.js";
+import { decodeEncodedArg } from "./helpers/v2.js";
+
+const WRAPPER = "# fixed trusted wrapper\nWrite-Host 'wrapper'";
 
 describe("spawnPowerShell", () => {
   let originalBunSpawn: typeof Bun.spawn;
@@ -32,228 +27,122 @@ describe("spawnPowerShell", () => {
     (Bun as unknown as { spawn: typeof originalBunSpawn }).spawn = originalBunSpawn;
   });
 
-  describe("spawn option payloads", () => {
-    it("calls Bun.spawn with cmd from buildPowerShellCommand", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-      };
+  const baseOptions = (): SpawnPowerShellOptions => ({
+    exePath: "/usr/bin/pwsh",
+    wrapper: WRAPPER,
+    input: "Write-Host 'Hello'",
+    cwd: "/tmp",
+  });
 
-      spawnPowerShell(options);
+  describe("spawn option payloads", () => {
+    it("calls Bun.spawn with cmd from buildPowerShellCommand(exePath, wrapper)", () => {
+      spawnPowerShell(baseOptions());
 
       expect(spawnMock).toHaveBeenCalledTimes(1);
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      expect(callArg.cmd).toEqual(buildPowerShellCommand("/usr/bin/pwsh"));
+      expect(callArg.cmd).toEqual(buildPowerShellCommand("/usr/bin/pwsh", WRAPPER));
     });
 
     it("includes all expected PowerShell flags in cmd", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-        command: "Get-Process",
-        cwd: "C:\\Temp",
-      };
-
-      spawnPowerShell(options);
+      spawnPowerShell({ ...baseOptions(), exePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" });
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      expect(callArg.cmd).toEqual([
-        "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+      expect(callArg.cmd.slice(0, 6)).toEqual([
+        "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
         "-NoProfile",
         "-NonInteractive",
-        "-Command",
-        "-",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
       ]);
+      expect(callArg.cmd).toHaveLength(7);
+    });
+
+    it("argv payload decodes to exactly the trusted wrapper", () => {
+      spawnPowerShell(baseOptions());
+
+      const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
+      expect(decodeEncodedArg(callArg.cmd)).toBe(WRAPPER);
+    });
+
+    it("sends the user command on stdin as UTF-8, never in argv", () => {
+      spawnPowerShell(baseOptions());
+
+      const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array; cmd: string[] };
+      expect(callArg.stdin).toBeInstanceOf(Uint8Array);
+      expect(new TextDecoder().decode(callArg.stdin)).toBe("Write-Host 'Hello'");
+      expect(callArg.cmd.some((arg) => arg.includes("Write-Host"))).toBe(false);
+      expect(decodeEncodedArg(callArg.cmd)).not.toContain("Write-Host 'Hello'");
     });
 
     it("uses the provided cwd", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/custom/working/dir",
-      };
-
-      spawnPowerShell(options);
+      spawnPowerShell({ ...baseOptions(), cwd: "/custom/working/dir" });
 
       const callArg = spawnMock.mock.calls[0][0] as { cwd: string };
       expect(callArg.cwd).toBe("/custom/working/dir");
     });
 
     it("sets stdout to pipe", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { stdout: string };
-      expect(callArg.stdout).toBe("pipe");
+      spawnPowerShell(baseOptions());
+      expect((spawnMock.mock.calls[0][0] as { stdout: string }).stdout).toBe("pipe");
     });
 
     it("sets stderr to pipe", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { stderr: string };
-      expect(callArg.stderr).toBe("pipe");
+      spawnPowerShell(baseOptions());
+      expect((spawnMock.mock.calls[0][0] as { stderr: string }).stderr).toBe("pipe");
     });
 
     it("sets windowsHide to true", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { windowsHide: boolean };
-      expect(callArg.windowsHide).toBe(true);
+      spawnPowerShell(baseOptions());
+      expect((spawnMock.mock.calls[0][0] as { windowsHide: boolean }).windowsHide).toBe(true);
     });
 
     it("passes AbortSignal when provided", () => {
       const controller = new AbortController();
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-        signal: controller.signal,
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { signal: AbortSignal };
-      expect(callArg.signal).toBe(controller.signal);
+      spawnPowerShell({ ...baseOptions(), signal: controller.signal });
+      expect((spawnMock.mock.calls[0][0] as { signal: AbortSignal }).signal).toBe(controller.signal);
     });
 
-    it("does not include signal when not provided", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-      };
+    it("merges extra env over process.env", () => {
+      spawnPowerShell({ ...baseOptions(), env: { EP_AST_MARK: "__EP_x_" } });
 
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { signal?: AbortSignal };
-      expect(callArg.signal).toBeUndefined();
-    });
-  });
-
-  describe("stdin transport", () => {
-    it("passes command text as Uint8Array in stdin option", () => {
-      const scriptText = "Write-Host 'Hello World'";
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: scriptText,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array };
-      expect(callArg.stdin).toBeInstanceOf(Uint8Array);
-    });
-
-    it("encodes command text as UTF-8 in stdin", () => {
-      const scriptText = "Write-Host 'Hello World'";
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: scriptText,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array };
-      const decoded = new TextDecoder().decode(callArg.stdin);
-      expect(decoded).toBe(scriptText);
-    });
-
-    it("handles multi-line scripts in stdin", () => {
-      const scriptText = `
-        $name = "Test"
-        Write-Host "Hello $name"
-        Get-Process | Select-Object -First 5
-      `.trim();
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: scriptText,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array };
-      const decoded = new TextDecoder().decode(callArg.stdin);
-      expect(decoded).toBe(scriptText);
-    });
-
-    it("handles Unicode characters in stdin", () => {
-      const scriptText = "Write-Host '🎉 Hello 世界'";
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: scriptText,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array };
-      const decoded = new TextDecoder().decode(callArg.stdin);
-      expect(decoded).toBe(scriptText);
+      const callArg = spawnMock.mock.calls[0][0] as { env: Record<string, string> };
+      expect(callArg.env.EP_AST_MARK).toBe("__EP_x_");
+      expect(callArg.env.PATH ?? callArg.env.Path).toBeTruthy();
     });
   });
 
   describe("security invariants", () => {
     it("does NOT include user script text in argv", () => {
-      const maliciousScript = "Write-Host 'Hello'; Invoke-MaliciousCommand";
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: maliciousScript,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
+      const malicious = "Write-Host 'Hello'; Invoke-MaliciousCommand";
+      spawnPowerShell({ ...baseOptions(), input: malicious });
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      // Script text should never appear in cmd (argv)
-      expect(callArg.cmd).not.toContain(maliciousScript);
-      expect(callArg.cmd.some(arg => arg.includes("Write-Host"))).toBe(false);
-      expect(callArg.cmd.some(arg => arg.includes("Invoke-MaliciousCommand"))).toBe(false);
+      expect(callArg.cmd).not.toContain(malicious);
+      expect(callArg.cmd.some((arg) => arg.includes("Invoke-MaliciousCommand"))).toBe(false);
+      expect(decodeEncodedArg(callArg.cmd)).not.toContain("Invoke-MaliciousCommand");
     });
 
-    it("cmd array always has exactly 5 elements regardless of script", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Some very long script with many commands; Do-This; Do-That; Get-Process",
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
+    it("cmd array always has exactly 7 elements regardless of input", () => {
+      spawnPowerShell({ ...baseOptions(), input: "x".repeat(5000) + "; Get-Process" });
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      expect(callArg.cmd).toHaveLength(5);
+      expect(callArg.cmd).toHaveLength(7);
     });
 
-    it("cmd ends with stdin marker (-)", () => {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'test'",
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
+    it("cmd ends with the Base64 encoded wrapper payload", () => {
+      spawnPowerShell(baseOptions());
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      expect(callArg.cmd[callArg.cmd.length - 1]).toBe("-");
+      expect(callArg.cmd[callArg.cmd.length - 1]).toMatch(/^[A-Za-z0-9+/]+={0,2}$/);
+    });
+
+    it("handles Unicode input on stdin", () => {
+      const input = "Write-Host '世界 🎉'";
+      spawnPowerShell({ ...baseOptions(), input });
+
+      const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array };
+      expect(new TextDecoder().decode(callArg.stdin)).toBe(input);
     });
   });
 
@@ -268,15 +157,7 @@ describe("spawnPowerShell", () => {
       } as unknown as ReturnType<typeof Bun.spawn>;
       spawnMock.mockReturnValue(mockSubprocess);
 
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: "Write-Host 'Hello'",
-        cwd: "/tmp",
-      };
-
-      const result = spawnPowerShell(options);
-
-      expect(result).toBe(mockSubprocess);
+      expect(spawnPowerShell(baseOptions())).toBe(mockSubprocess);
     });
   });
 });

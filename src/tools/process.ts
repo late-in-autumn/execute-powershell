@@ -1,15 +1,195 @@
+import { randomUUID } from "node:crypto";
+import { deflateRawSync, inflateRawSync } from "node:zlib";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+
 /**
- * Build PowerShell command argv array with security invariants.
+ * Fail-fast, UTF-8 prologue prepended to every executed command.
  *
- * SECURITY: This function must NEVER accept or include user-supplied script text
- * in the returned argv array. Script text must be passed via stdin to prevent
- * command-line injection attacks.
+ * - `$ErrorActionPreference = 'Stop'` makes any PowerShell error terminating.
+ * - `$PSNativeCommandUseErrorActionPreference = $true` (PowerShell 7.4+) makes
+ *   native CLI non-zero exit codes throw as well, so the first failure halts
+ *   the script and the process exits non-zero.
+ * - Console input/output and `$OutputEncoding` are pinned to UTF-8 (no BOM) so
+ *   internationalized text survives the round trip through pipes intact.
+ * - `$PSStyle.OutputRendering = 'PlainText'` strips ANSI sequences from
+ *   rendered output.
  *
- * @param exePath - Path to the PowerShell executable
+ * The prologue only ever sets session state; it contains no user input.
+ */
+export const POWERSHELL_PROLOGUE = [
+  "$ErrorActionPreference = 'Stop'",
+  "$PSNativeCommandUseErrorActionPreference = $true",
+  "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
+  "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
+  "$OutputEncoding = [Console]::OutputEncoding",
+  "$PSStyle.OutputRendering = 'PlainText'",
+].join("\n");
+
+/**
+ * Encodes script text for `pwsh -EncodedCommand`: Base64 of the UTF-16LE
+ * bytes. `charCodeAt` yields UTF-16 code units, so surrogate pairs (emoji,
+ * rare CJK) are encoded correctly.
+ */
+export function encodePowerShellScript(script: string): string {
+  const bytes = new Uint8Array(script.length * 2);
+  for (let i = 0; i < script.length; i++) {
+    const code = script.charCodeAt(i);
+    bytes[i * 2] = code & 0xff;
+    bytes[i * 2 + 1] = (code >> 8) & 0xff;
+  }
+  return Buffer.from(bytes).toString("base64");
+}
+
+/**
+ * Wraps a trusted script in a small bootstrap that inflates it at runtime.
+ *
+ * The trusted wrapper/host scripts are too large to fit in argv even as Base64
+ * (the Windows command line is limited to ~32k chars and `-EncodedCommand`
+ * payloads are UTF-16LE), so the argv payload is a tiny bootstrap that
+ * Base64-decodes and raw-inflates the real script in memory:
+ *
+ *   $__epZ = [Convert]::FromBase64String('<deflate+base64 of UTF-8 script>')
+ *   ... DeflateStream decompress ... . ([scriptblock]::Create($__epScript))
+ *
+ * The bootstrap contains only trusted code; the inflated script is never
+ * written to disk and never passes through another shell layer.
+ */
+export function encodeTrustedScriptForArgv(script: string): string {
+  const b64 = deflateRawSync(Buffer.from(script, "utf-8")).toString("base64");
+  return [
+    `$__epZ = [Convert]::FromBase64String('${b64}')`,
+    "$__epMs = New-Object System.IO.MemoryStream($__epZ, 0, $__epZ.Length)",
+    "$__epDs = New-Object System.IO.Compression.DeflateStream($__epMs, [System.IO.Compression.CompressionMode]::Decompress)",
+    "$__epSr = New-Object System.IO.StreamReader($__epDs, [System.Text.UTF8Encoding]::new($false))",
+    "$__epScript = $__epSr.ReadToEnd()",
+    "$__epSr.Dispose(); $__epDs.Dispose(); $__epMs.Dispose()",
+    ". ([scriptblock]::Create($__epScript))",
+  ].join("\n");
+}
+
+/**
+ * Inverse of {@link encodeTrustedScriptForArgv} for the decoded
+ * `-EncodedCommand` payload: returns the full trusted script (used by tests
+ * and diagnostics). Returns the input unchanged when it is not a bootstrap.
+ */
+export function expandEncodedScript(decoded: string): string {
+  const m = /FromBase64String\('([A-Za-z0-9+/=]+)'\)/.exec(decoded);
+  if (!m) return decoded;
+  try {
+    return inflateRawSync(Buffer.from(m[1], "base64")).toString("utf-8");
+  } catch {
+    return decoded;
+  }
+}
+
+/** Windows command-line length limit (CreateProcess) minus headroom. */
+const MAX_ARGV_CHARS = 30000;
+
+const scriptFileCache = new Map<string, string>();
+const writtenScriptFiles: string[] = [];
+let cleanupRegistered = false;
+
+function ensureScriptCleanup(): void {
+  if (cleanupRegistered) return;
+  cleanupRegistered = true;
+  process.on("exit", () => {
+    for (const f of writtenScriptFiles) {
+      try {
+        fs.unlinkSync(f);
+      } catch {
+        // best effort
+      }
+    }
+  });
+}
+
+/**
+ * Fallback for scripts too large even when compressed: write the trusted
+ * script to an exclusively-created (`wx`, so no pre-existing file or symlink
+ * can be planted) randomly-named file in a private temp dir, mode 0600, and
+ * return its path for `-File`. Returns null when the temp dir is unusable.
+ */
+export function materializeTrustedScript(script: string): string | null {
+  const cached = scriptFileCache.get(script);
+  if (cached) return cached;
+  try {
+    ensureScriptCleanup();
+    const dir = path.join(os.tmpdir(), "execute-powershell");
+    fs.mkdirSync(dir, { recursive: true });
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const file = path.join(dir, `ep-${randomUUID()}.ps1`);
+      try {
+        fs.writeFileSync(file, script, { encoding: "utf-8", flag: "wx", mode: 0o600 });
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "EEXIST") continue;
+        throw error;
+      }
+      try {
+        fs.chmodSync(file, 0o600);
+      } catch {
+        // Windows ACLs are per-user already; best effort on POSIX
+      }
+      scriptFileCache.set(script, file);
+      writtenScriptFiles.push(file);
+      return file;
+    }
+  } catch {
+    // fall through
+  }
+  return null;
+}
+
+/**
+ * Builds the PowerShell argv array.
+ *
+ * Only the *trusted wrapper script* travels in argv — as a compressed Base64
+ * UTF-16LE `-EncodedCommand` bootstrap (or, for oversized scripts, as a `-File`
+ * path to a plugin-written temp file): this eliminates the quoting/escaping
+ * corruption that plain `-Command` text suffers from on Windows (ConPTY,
+ * cmd.exe metacharacters, percent expansion), and Base64/a file path cannot
+ * be re-interpreted as PowerShell or shell syntax by an intermediate layer.
+ * The *untrusted command* never appears in argv — it is sent on stdin by
+ * `spawnPowerShell`, so it also stays out of process listings.
+ *
+ * @param exePath - Path to the pwsh executable
+ * @param wrapperScript - The trusted wrapper (prologue + validator) to run
+ * @param options.extraArgs - Extra fixed flags (e.g. "-NoLogo")
  * @returns Array of command-line arguments for spawning PowerShell
  */
-export function buildPowerShellCommand(exePath: string): string[] {
-  return [exePath, "-NoProfile", "-NonInteractive", "-Command", "-"];
+export function buildPowerShellCommand(
+  exePath: string,
+  wrapperScript: string,
+  options: { extraArgs?: string[] } = {}
+): string[] {
+  const extra = options.extraArgs ?? [];
+  const encoded = [
+    exePath,
+    "-NoProfile",
+    "-NonInteractive",
+    ...extra,
+    "-ExecutionPolicy",
+    "Bypass",
+    "-EncodedCommand",
+    encodePowerShellScript(encodeTrustedScriptForArgv(wrapperScript)),
+  ];
+  if (encoded.join(" ").length < MAX_ARGV_CHARS) return encoded;
+
+  const scriptPath = materializeTrustedScript(wrapperScript);
+  if (scriptPath) {
+    return [
+      exePath,
+      "-NoProfile",
+      "-NonInteractive",
+      ...extra,
+      "-ExecutionPolicy",
+      "Bypass",
+      "-File",
+      scriptPath,
+    ];
+  }
+  return encoded;
 }
 
 /**
@@ -118,40 +298,48 @@ export function createTerminationSignal(
 }
 
 /**
- * Options for spawning a PowerShell process with stdin transport.
+ * Options for spawning a one-shot PowerShell process.
  */
 export interface SpawnPowerShellOptions {
   /** Path to the PowerShell executable */
   exePath: string;
-  /** PowerShell script text (goes to stdin, NOT argv) */
-  command: string;
+  /** Trusted wrapper script, encoded into the -EncodedCommand argv payload */
+  wrapper: string;
+  /** Untrusted command text, sent on stdin (never in argv) */
+  input: string;
   /** Working directory for the spawned process */
   cwd: string;
   /** Optional AbortSignal for cancellation */
   signal?: AbortSignal;
+  /** Extra environment variables (merged over process.env) */
+  env?: Record<string, string>;
 }
 
 /**
- * Spawn a PowerShell process with script text passed via stdin.
+ * Spawn a one-shot PowerShell process running the given command.
  *
- * SECURITY: The command text is NEVER included in argv - it is always
- * passed via stdin to prevent command-line injection attacks.
+ * The trusted wrapper travels as a Base64 UTF-16LE `-EncodedCommand` argument;
+ * the untrusted command is written to stdin as UTF-8, so no quoting or escaping
+ * layer can corrupt it and it never appears in argv or process listings.
  *
- * @param options - Spawn options including exePath, command, cwd, and signal
+ * @param options - Spawn options including exePath, wrapper, input, cwd, signal, env
  * @returns Subprocess handle with piped stdout/stderr
  */
 export function spawnPowerShell(options: SpawnPowerShellOptions) {
-  const cmd = buildPowerShellCommand(options.exePath);
-  const stdin = new TextEncoder().encode(options.command);
+  const cmd = buildPowerShellCommand(options.exePath, options.wrapper);
 
   return Bun.spawn({
     cmd,
-    stdin,
+    stdin: new TextEncoder().encode(options.input),
     cwd: options.cwd,
     stdout: "pipe",
     stderr: "pipe",
     signal: options.signal,
     windowsHide: true,
+    // On POSIX, give the child its own process group so terminateProcessTree
+    // can kill(-pid) the whole tree on timeout/abort.
+    ...(process.platform !== "win32" ? { detached: true } : {}),
+    env: options.env ? { ...process.env, ...options.env } : process.env,
   });
 }
 
@@ -206,9 +394,16 @@ export async function terminateProcessTree(pid: number): Promise<void> {
       }
     }
   } else {
-    // Unix: kill negative PID kills process group
+    // Unix: kill the negative PID (process group) when the child leads its own
+    // group (spawned detached), then always try the direct PID as a fallback —
+    // without `detached` the child shares our group and -pid fails with ESRCH.
     try {
       process.kill(-pid, "SIGKILL");
+    } catch {
+      // Not a group leader, or already gone
+    }
+    try {
+      process.kill(pid, "SIGKILL");
     } catch {
       // Process may already be dead
     }

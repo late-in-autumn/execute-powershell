@@ -144,7 +144,7 @@ describe("terminateProcessTree", () => {
       });
     });
 
-    it("calls process.kill with negative PID and SIGKILL", async () => {
+    it("calls process.kill with negative PID (group) then direct PID, both SIGKILL", async () => {
       const killCalls: Array<{ pid: number; signal: string }> = [];
       const killMock = mock((pid: number, signal: string) => {
         killCalls.push({ pid, signal });
@@ -153,9 +153,13 @@ describe("terminateProcessTree", () => {
 
       await terminateProcessTree(12345);
 
-      expect(killMock).toHaveBeenCalledTimes(1);
+      // group kill first (works when the child leads its own process group),
+      // then the direct PID as a fallback (child shares our group otherwise)
+      expect(killMock).toHaveBeenCalledTimes(2);
       expect(killCalls[0].pid).toBe(-12345);
       expect(killCalls[0].signal).toBe("SIGKILL");
+      expect(killCalls[1].pid).toBe(12345);
+      expect(killCalls[1].signal).toBe("SIGKILL");
     });
 
     it("handles different PIDs on Unix", async () => {
@@ -168,6 +172,7 @@ describe("terminateProcessTree", () => {
       await terminateProcessTree(99999);
 
       expect(killCalls[0].pid).toBe(-99999);
+      expect(killCalls[1].pid).toBe(99999);
     });
 
     it("ignores errors when process is already dead", async () => {
@@ -194,7 +199,7 @@ describe("terminateProcessTree", () => {
 
       await terminateProcessTree(12345);
 
-      expect(killMock).toHaveBeenCalledTimes(1);
+      expect(killMock).toHaveBeenCalledTimes(2);
       expect(killCalls[0].pid).toBe(-12345);
     });
   });
@@ -224,7 +229,7 @@ describe("terminateProcessTree", () => {
 
       await terminateProcessTree(12345);
 
-      expect(killMock).toHaveBeenCalledTimes(1);
+      expect(killMock).toHaveBeenCalledTimes(2);
       expect(spawnMock).toHaveBeenCalledTimes(0);
     });
 
@@ -239,7 +244,7 @@ describe("terminateProcessTree", () => {
 
       await terminateProcessTree(12345);
 
-      expect(killMock).toHaveBeenCalledTimes(1);
+      expect(killMock).toHaveBeenCalledTimes(2);
       expect(spawnMock).toHaveBeenCalledTimes(0);
     });
 
@@ -254,7 +259,7 @@ describe("terminateProcessTree", () => {
 
       await terminateProcessTree(12345);
 
-      expect(killMock).toHaveBeenCalledTimes(1);
+      expect(killMock).toHaveBeenCalledTimes(2);
       expect(spawnMock).toHaveBeenCalledTimes(0);
     });
   });
@@ -344,7 +349,9 @@ describe("execute_powershell termination integration", () => {
         return {
           ...signal,
           dispose: () => {
-            disposeCalls++;
+            // Only count the tool call's own coordinator (timeout_ms: 50);
+            // the AST pre-check creates and disposes its own separately.
+            if (timeoutMs === 50) disposeCalls++;
             signal.dispose();
           },
         };

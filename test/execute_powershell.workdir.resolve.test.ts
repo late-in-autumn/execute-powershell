@@ -125,7 +125,11 @@ describe("resolveWorkdir", () => {
       const result = resolveWorkdir(contextDir, path.sep);
 
       expect(path.isAbsolute(result)).toBe(true);
-      expect(result).toBe(path.normalize(path.sep));
+      // On POSIX a bare separator is the filesystem root; on Windows it is
+      // drive-relative and resolves to the context drive's root.
+      const expected =
+        process.platform === "win32" ? path.parse(contextDir).root : path.normalize(path.sep);
+      expect(result).toBe(expected);
     });
 
     it("resolves multiple levels of parent traversal", () => {

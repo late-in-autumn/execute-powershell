@@ -46,7 +46,11 @@ export async function runCheck(): Promise<{ success: boolean; missing: string[] 
   const output = await new Response(proc.stdout).text();
 
   try {
-    const packResult: PackResult[] = JSON.parse(output);
+    const parsed: unknown = JSON.parse(output);
+    // npm <= 10 emits an array; npm >= 11 emits an object keyed by package name.
+    const packResult: PackResult[] = Array.isArray(parsed)
+      ? (parsed as PackResult[])
+      : (Object.values(parsed as Record<string, PackResult>) as PackResult[]);
     const missing = validatePackFiles(packResult);
     return { success: missing.length === 0, missing };
   } catch {

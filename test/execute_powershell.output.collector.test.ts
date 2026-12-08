@@ -374,4 +374,26 @@ describe("collectCombinedOutput", () => {
       expect(result).toBe("unix\nwindows\r\nmixed\r\n");
     });
   });
+
+  describe("in-memory cap", () => {
+    it("keeps the front of the output and drops the tail beyond maxBytes", async () => {
+      const stdout = createSyntheticStream(["0123456789abcdef"]);
+      const stderr = createSyntheticStream([]);
+
+      const result = await collectCombinedOutput({ stdout, stderr }, { maxBytes: 10 });
+
+      expect(result.startsWith("0123456789")).toBe(true);
+      expect(result).toContain("in-memory cap");
+      expect(result).toContain("6 bytes dropped");
+    });
+
+    it("returns everything when under the cap", async () => {
+      const stdout = createSyntheticStream(["small"]);
+      const stderr = createSyntheticStream([]);
+
+      const result = await collectCombinedOutput({ stdout, stderr }, { maxBytes: 1024 });
+
+      expect(result).toBe("small");
+    });
+  });
 });

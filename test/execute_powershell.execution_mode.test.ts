@@ -1,5 +1,13 @@
 import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
-import { spawnPowerShell, SpawnPowerShellOptions, buildPowerShellCommand } from "../src/tools/process.js";
+
+import {
+  spawnPowerShell,
+  SpawnPowerShellOptions,
+  buildPowerShellCommand,
+} from "../src/tools/process.js";
+import { decodeEncodedArg } from "./helpers/v2.js";
+
+const WRAPPER = "# trusted wrapper\nWrite-Host 'w'";
 
 describe("Execution-Mode Compliance", () => {
   let originalBunSpawn: typeof Bun.spawn;
@@ -23,152 +31,101 @@ describe("Execution-Mode Compliance", () => {
     (Bun as unknown as { spawn: typeof originalBunSpawn }).spawn = originalBunSpawn;
   });
 
-  it("uses -Command - for stdin transport", () => {
-    const options: SpawnPowerShellOptions = {
-      exePath: "/usr/bin/pwsh",
-      command: "Write-Host 'test'",
-      cwd: "/tmp",
-    };
+  const opts = (command: string): SpawnPowerShellOptions => ({
+    exePath: "/usr/bin/pwsh",
+    wrapper: WRAPPER,
+    input: command,
+    cwd: "/tmp",
+  });
 
-    spawnPowerShell(options);
+  it("launches a fixed wrapper via -EncodedCommand (not -Command -)", () => {
+    spawnPowerShell(opts("Write-Host 'test'"));
 
     const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
     const argv = callArg.cmd;
 
-    // Verify argv has -Command
-    expect(argv).toContain("-Command");
-    // Verify argv ends with -
-    expect(argv[argv.length - 1]).toBe("-");
-    // Verify -Command is at index 3 (0: exePath, 1: -NoProfile, 2: -NonInteractive, 3: -Command, 4: -)
-    expect(argv[3]).toBe("-Command");
-  });
-
-  it("excludes -EncodedCommand", () => {
-    const options: SpawnPowerShellOptions = {
-      exePath: "/usr/bin/pwsh",
-      command: "Write-Host 'test'",
-      cwd: "/tmp",
-    };
-
-    spawnPowerShell(options);
-
-    const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-    const argv = callArg.cmd;
-
-    // Verify no -EncodedCommand in argv
-    expect(argv).not.toContain("-EncodedCommand");
-    expect(argv.some(arg => arg.toLowerCase().includes("encodedcommand"))).toBe(false);
-    expect(argv.some(arg => arg.toLowerCase().includes("-e"))).toBe(false);
-    expect(argv.some(arg => arg.toLowerCase().includes("-ec"))).toBe(false);
-  });
-
-  it("does not include script text in argv", () => {
-    const userScript = "Write-Host 'Secret Command'; Get-Process";
-    const options: SpawnPowerShellOptions = {
-      exePath: "/usr/bin/pwsh",
-      command: userScript,
-      cwd: "/tmp",
-    };
-
-    spawnPowerShell(options);
-
-    const callArg = spawnMock.mock.calls[0][0] as { cmd: string[]; stdin: Uint8Array };
-    const argv = callArg.cmd;
-    const stdin = callArg.stdin;
-
-    // Verify command text not in argv
-    expect(argv).not.toContain(userScript);
-    expect(argv.some(arg => arg.includes("Write-Host"))).toBe(false);
-    expect(argv.some(arg => arg.includes("Secret Command"))).toBe(false);
-    expect(argv.some(arg => arg.includes("Get-Process"))).toBe(false);
-
-    // Verify command text in stdin
-    const decodedStdin = new TextDecoder().decode(stdin);
-    expect(decodedStdin).toBe(userScript);
-  });
-
-  it("verifies argv structure matches buildPowerShellCommand output", () => {
-    const options: SpawnPowerShellOptions = {
-      exePath: "/usr/bin/pwsh",
-      command: "Write-Host 'test'",
-      cwd: "/tmp",
-    };
-
-    spawnPowerShell(options);
-
-    const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-    const expectedArgv = buildPowerShellCommand("/usr/bin/pwsh");
-
-    expect(callArg.cmd).toEqual(expectedArgv);
-    expect(callArg.cmd).toEqual([
+    expect(argv).toContain("-EncodedCommand");
+    expect(argv).not.toContain("-Command");
+    expect(argv[argv.length - 1]).not.toBe("-");
+    expect(argv.slice(0, 6)).toEqual([
       "/usr/bin/pwsh",
       "-NoProfile",
       "-NonInteractive",
-      "-Command",
-      "-",
+      "-ExecutionPolicy",
+      "Bypass",
+      "-EncodedCommand",
     ]);
   });
 
-  it("excludes -EncodedCommand for all script variations", () => {
+  it("sends the user command on stdin as UTF-8, not in argv", () => {
+    spawnPowerShell(opts("Write-Host 'test'"));
+
+    const callArg = spawnMock.mock.calls[0][0] as { stdin: Uint8Array; cmd: string[] };
+    expect(callArg.stdin).toBeInstanceOf(Uint8Array);
+    expect(new TextDecoder().decode(callArg.stdin)).toBe("Write-Host 'test'");
+  });
+
+  it("does not include plaintext script text in argv", () => {
+    const userScript = "Write-Host 'Secret Command'; Get-Process";
+    spawnPowerShell(opts(userScript));
+
+    const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
+    const argv = callArg.cmd;
+
+    expect(argv).not.toContain(userScript);
+    expect(argv.some((arg) => arg.includes("Secret Command"))).toBe(false);
+    expect(argv.some((arg) => arg.includes("Get-Process"))).toBe(false);
+    expect(decodeEncodedArg(argv)).not.toContain("Secret Command");
+  });
+
+  it("argv payload decodes to exactly the trusted wrapper", () => {
+    spawnPowerShell(opts("Write-Host 'héllo 世界'"));
+
+    const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
+    expect(decodeEncodedArg(callArg.cmd)).toBe(WRAPPER);
+  });
+
+  it("verifies argv structure matches buildPowerShellCommand output", () => {
+    spawnPowerShell(opts("Write-Host 'test'"));
+
+    const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
+    expect(callArg.cmd).toEqual(buildPowerShellCommand("/usr/bin/pwsh", WRAPPER));
+  });
+
+  it("keeps hostile script text intact on stdin while argv stays clean", () => {
     const testScripts = [
       "Write-Host 'simple'",
       "Get-Process | Where-Object { $_.Name -like '*test*' }",
       "Invoke-Expression 'malicious code'",
       "-EncodedCommand abc123",
       "-e base64encodedstring",
-    ];
-
-    for (const script of testScripts) {
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: script,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
-
-      const callArg = spawnMock.mock.calls[spawnMock.mock.calls.length - 1][0] as { cmd: string[] };
-      const argv = callArg.cmd;
-
-      // argv should never contain -EncodedCommand regardless of script content
-      expect(argv).not.toContain("-EncodedCommand");
-      expect(argv.length).toBe(5);
-    }
-  });
-
-  it("ensures script text is only in stdin, never in argv", () => {
-    const testScripts = [
-      "Write-Host 'Hello World'",
       "$password = 'secret123'; Write-Host $password",
-      "Invoke-MaliciousCommand -Arg1 'value1'",
       `Get-Content "C:\\Users\\Test\\file.txt"`,
+      "Write-Host \"a\"; rm -rf / # bash-looking text is just PowerShell text here",
+      "Write-Host $(\"nested $(Get-Date) `$(and backtick)\")",
+      "multi\nline\nscript\nwith\nnewlines",
     ];
 
     for (const script of testScripts) {
-      // Reset mock to get fresh calls
       spawnMock.mockClear();
-
-      const options: SpawnPowerShellOptions = {
-        exePath: "/usr/bin/pwsh",
-        command: script,
-        cwd: "/tmp",
-      };
-
-      spawnPowerShell(options);
+      spawnPowerShell(opts(script));
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[]; stdin: Uint8Array };
       const argv = callArg.cmd;
-      const stdin = callArg.stdin;
 
-      // Script should NOT be in any argv element
-      for (const arg of argv) {
-        expect(arg).not.toBe(script);
-        expect(arg).not.toContain(script.substring(0, 20)); // Check first 20 chars
-      }
-
-      // Script SHOULD be in stdin
-      const decodedStdin = new TextDecoder().decode(stdin);
-      expect(decodedStdin).toBe(script);
+      // the wrapper is fixed: six hardening flags + one Base64 payload
+      expect(argv.slice(0, 6)).toEqual([
+        "/usr/bin/pwsh",
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-EncodedCommand",
+      ]);
+      expect(argv).toHaveLength(7);
+      expect(decodeEncodedArg(argv)).toBe(WRAPPER);
+      // the command round-trips on stdin verbatim
+      expect(new TextDecoder().decode(callArg.stdin)).toBe(script);
     }
   });
 });

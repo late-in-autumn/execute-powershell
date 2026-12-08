@@ -6,6 +6,9 @@ import {
   createExternalDirectoryApprovals,
   watchPermissionEvents,
 } from "../../src/tools/approvals.js";
+import { clearPowerShellVersionCache } from "../../src/tools/powershell_exe.js";
+import { expandEncodedScript, POWERSHELL_PROLOGUE } from "../../src/tools/process.js";
+import type { PowerShellSessionPool } from "../../src/tools/session_pool.js";
 
 /** Shape of a V2 `ctx.permission.assert` input. */
 export interface AssertInput {
@@ -44,6 +47,12 @@ export interface FakePluginContextOptions {
   permissionEvents?: unknown[];
   /** Disables durable approvals, mirroring `rememberExternalApprovals: false`. */
   rememberExternalApprovals?: boolean;
+  /** Passed to the tool as `powershellPath`. */
+  powershellPath?: string;
+  /** Passed to the tool as `astValidation`. */
+  astValidation?: boolean;
+  /** Passed to the tool as the persistent-session pool. */
+  pool?: PowerShellSessionPool;
 }
 
 /** A permission evaluation as seen by an evaluate hook. */
@@ -220,6 +229,9 @@ export function createFakeToolContext(
 export function createTestTool(
   options: FakePluginContextOptions & FakeToolContextOptions = {}
 ) {
+  // Deterministic version probes per test even when Bun.spawn is mocked.
+  clearPowerShellVersionCache();
+
   const fake = createFakePluginContext(options);
 
   const approvals = createExternalDirectoryApprovals(fake.ctx, {
@@ -230,7 +242,12 @@ export function createTestTool(
 
   void fake.ctx.permission.hook("evaluate", createExternalDirectoryAskHook(approvals));
 
-  const tool = createExecutePowerShellTool(fake.ctx, { approvals });
+  const tool = createExecutePowerShellTool(fake.ctx, {
+    approvals,
+    pool: options.pool,
+    powershellPath: options.powershellPath,
+    astValidation: options.astValidation,
+  });
   const context = createFakeToolContext(options);
   return { ...fake, tool, context, approvals, events };
 }
@@ -252,9 +269,124 @@ export interface SpawnMockOptions {
   pid?: number;
   /** Delays both output and exit, for timeout tests. */
   delayMs?: number;
+  /** Version string reported by the pwsh version probe. Defaults to "7.4.6". */
+  version?: string;
+  /**
+   * Verdict the in-process AST validator reports for the one-shot wrapper:
+   * when `ok` is false the mock emits the `<mark>AST_BLOCKED__<json>` line on
+   * stderr and exits 99 (mirroring the real wrapper). Ignored when the spawn
+   * carries `EP_AST_VALIDATE=0`. Defaults to ok.
+   */
+  astResult?: { ok: boolean; violations?: unknown[] };
+  /** Factory for fake persistent-session processes (host-script spawns). */
+  sessionFactory?: (spawnArgs: any) => unknown;
+  /** Captured inputs: stdin text of each one-shot wrapper spawn. */
+  inputs?: string[];
 }
 
-/** Mocks `Bun.spawn` with a fixed stdout/stderr pair. */
+/**
+ * Decodes the -EncodedCommand payload of a pwsh argv array (UTF-16LE Base64)
+ * and expands the compressed-bootstrap wrapper back to the full trusted script.
+ */
+export function decodeEncodedArg(argv: string[]): string | null {
+  const idx = argv.indexOf("-EncodedCommand");
+  if (idx < 0 || idx + 1 >= argv.length) return null;
+  return expandEncodedScript(Buffer.from(argv[idx + 1], "base64").toString("utf16le"));
+}
+
+/** Result a fake session produces for one command. */
+export interface FakeSessionCommandResult {
+  stdout?: string;
+  stderr?: string;
+  exitCode?: number;
+  /** When set, the fake host emits an AST blocked verdict (command not executed). */
+  blocked?: unknown[];
+  /** When true, the streams are closed mid-command to simulate a dead process. */
+  die?: boolean;
+  /** When true, no sentinels are emitted: the command hangs until abort/timeout. */
+  hang?: boolean;
+}
+
+/**
+ * A fake persistent pwsh session: its stdin sink parses framed command blocks
+ * and answers with sentinel-framed output, mirroring SESSION_HOST_SCRIPT
+ * (sentinels carry the per-command terminator: `OUT_END__:<term>:<code>`).
+ */
+export interface FakePersistentSession {
+  stdout: ReadableStream<Uint8Array>;
+  stderr: ReadableStream<Uint8Array>;
+  stdin: { write: (data: Uint8Array) => Promise<void>; flush: () => Promise<void>; end: () => void };
+  exited: Promise<number>;
+  pid: number;
+  /** All framed payloads written to stdin, decoded. */
+  written: string[];
+  /** The command bodies extracted from the framed payloads (prologue stripped). */
+  commands: string[];
+}
+
+export function createFakePersistentSession(
+  spawnArgs: { env?: Record<string, string> },
+  onCommand?: (command: string) => FakeSessionCommandResult
+): FakePersistentSession {
+  const sentinel = spawnArgs.env?.EP_SENTINEL ?? "__EP_TESTSENTINEL";
+  const encoder = new TextEncoder();
+  let outCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  let errCtrl!: ReadableStreamDefaultController<Uint8Array>;
+  const stdout = new ReadableStream<Uint8Array>({ start(c) { outCtrl = c; } });
+  const stderr = new ReadableStream<Uint8Array>({ start(c) { errCtrl = c; } });
+  const written: string[] = [];
+  const commands: string[] = [];
+
+  const stdin = {
+    write: async (data: Uint8Array) => {
+      const text = new TextDecoder().decode(data);
+      written.push(text);
+      const lines = text.split("\n");
+      const term = lines[0];
+      const closeIdx = lines.lastIndexOf(term);
+      let body = closeIdx > 0 ? lines.slice(1, closeIdx).join("\n") : "";
+      if (body.startsWith(POWERSHELL_PROLOGUE + "\n")) {
+        body = body.slice(POWERSHELL_PROLOGUE.length + 1);
+      }
+      commands.push(body);
+      const r = onCommand?.(body) ?? {};
+      queueMicrotask(() => {
+        if (r.hang) { return; }
+        if (r.die) {
+          try { outCtrl.close(); } catch {}
+          try { errCtrl.close(); } catch {}
+          return;
+        }
+        if (r.blocked) {
+          const json = JSON.stringify({ ok: false, violations: r.blocked });
+          errCtrl.enqueue(encoder.encode(`${sentinel}${term}AST_BLOCKED__${json}\r\n`));
+          outCtrl.enqueue(encoder.encode(`${sentinel}OUT_END__:${term}:99\r\n`));
+          errCtrl.enqueue(encoder.encode(`${sentinel}ERR_END__:${term}:99\r\n`));
+          return;
+        }
+        const code = r.exitCode ?? 0;
+        if (r.stdout) outCtrl.enqueue(encoder.encode(r.stdout));
+        outCtrl.enqueue(encoder.encode(`${sentinel}OUT_END__:${term}:${code}\r\n`));
+        if (r.stderr) errCtrl.enqueue(encoder.encode(r.stderr));
+        errCtrl.enqueue(encoder.encode(`${sentinel}ERR_END__:${term}:${code}\r\n`));
+      });
+    },
+    flush: async () => {},
+    end: () => {
+      try { outCtrl.close(); } catch {}
+      try { errCtrl.close(); } catch {}
+    },
+  };
+
+  return { stdout, stderr, stdin, exited: Promise.resolve(0), pid: 424242, written, commands };
+}
+
+/**
+ * Mocks `Bun.spawn` with smart handling of the plugin's pwsh spawns:
+ * the version probe, the persistent-session host, and the one-shot wrapper
+ * (which receives the user command on stdin and may emit an AST blocked
+ * verdict when `astResult` says so).
+ */
 export function setupSpawnMock(options: SpawnMockOptions = {}) {
   const {
     stdout = "",
@@ -262,10 +394,23 @@ export function setupSpawnMock(options: SpawnMockOptions = {}) {
     exitCode = 0,
     pid = 12345,
     delayMs = 0,
+    version = "7.4.6",
   } = options;
 
-  return mock(() => {
+  return mock((spawnArgs: any) => {
     const encoder = new TextEncoder();
+    const cmd: unknown = spawnArgs?.cmd;
+
+    // Classify the spawn by markers in the -EncodedCommand wrapper payload.
+    let kind: "probe" | "host" | "wrapper" = "wrapper";
+    if (Array.isArray(cmd) && cmd.includes("-EncodedCommand")) {
+      const decoded = decodeEncodedArg(cmd as string[]);
+      if (decoded?.includes("PSVersionTable.PSVersion.ToString()")) kind = "probe";
+      else if (decoded?.includes("HOST_EOF__")) kind = "host";
+    }
+
+    // delayMs models a slow user command and applies to wrapper spawns only.
+    const delay = kind === "wrapper" ? delayMs : 0;
     const stream = (text: string) =>
       new ReadableStream<Uint8Array>({
         start(controller) {
@@ -273,18 +418,47 @@ export function setupSpawnMock(options: SpawnMockOptions = {}) {
             controller.enqueue(encoder.encode(text));
             controller.close();
           };
-          if (delayMs > 0) setTimeout(emit, delayMs);
+          if (delay > 0) setTimeout(emit, delay);
           else emit();
         },
       });
 
+    if (kind === "host") {
+      const session = options.sessionFactory
+        ? options.sessionFactory(spawnArgs)
+        : createFakePersistentSession(spawnArgs);
+      return session as unknown as ReturnType<typeof Bun.spawn>;
+    }
+    if (kind === "probe") {
+      return {
+        stdout: stream(version),
+        stderr: stream(""),
+        exited: Promise.resolve(0),
+        pid,
+      } as unknown as ReturnType<typeof Bun.spawn>;
+    }
+
+    // one-shot wrapper spawn: the user command arrived on stdin
+    if (spawnArgs?.stdin instanceof Uint8Array) {
+      options.inputs?.push(new TextDecoder().decode(spawnArgs.stdin));
+    }
+    const validate = spawnArgs?.env?.EP_AST_VALIDATE !== "0";
+    const mark = spawnArgs?.env?.EP_AST_MARK ?? "__EP_TESTMARK_";
+    if (validate && options.astResult && !options.astResult.ok) {
+      const json = JSON.stringify(options.astResult);
+      return {
+        stdout: stream(stdout),
+        stderr: stream(`${mark}AST_BLOCKED__${json}\r\n`),
+        exited: Promise.resolve(99),
+        pid,
+      } as unknown as ReturnType<typeof Bun.spawn>;
+    }
     return {
       stdout: stream(stdout),
       stderr: stream(stderr),
-      stdin: { write: () => {} },
       exited:
-        delayMs > 0
-          ? new Promise((resolve) => setTimeout(() => resolve(exitCode), delayMs))
+        delay > 0
+          ? new Promise((resolve) => setTimeout(() => resolve(exitCode), delay))
           : Promise.resolve(exitCode),
       pid,
     } as unknown as ReturnType<typeof Bun.spawn>;

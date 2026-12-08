@@ -1,5 +1,5 @@
 import path from "path";
-import { statSync } from "node:fs";
+import { realpathSync, statSync } from "node:fs";
 import os from "node:os";
 import type { PluginContext, ToolExecContext } from "./runtime.js";
 import type { ExternalDirectoryApprovals } from "./approvals.js";
@@ -11,6 +11,20 @@ import { markExternalDirectoryMetadata } from "./permission_hook.js";
  * Paths are normalized and deduplicated; an empty result means no
  * `external_directory` check is needed.
  */
+/**
+ * Best-effort physical resolution: follows junctions/symlinks for paths that
+ * exist, so a link inside the boundary that points outside is seen as
+ * external. Falls back to the lexical path when the target does not exist or
+ * cannot be resolved.
+ */
+export function realpathBestEffort(p: string): string {
+  try {
+    return realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
 export function findExternalDirectories(
   resolvedPaths: readonly string[],
   allowedRoots: readonly string[]
@@ -18,7 +32,7 @@ export function findExternalDirectories(
   const externalDirs = new Set<string>();
 
   for (const p of resolvedPaths) {
-    const normalized = path.normalize(p);
+    const normalized = path.normalize(realpathBestEffort(p));
     if (!isWithinBoundary(normalized, allowedRoots)) {
       externalDirs.add(normalized);
     }
@@ -145,6 +159,15 @@ export async function assertExternalDirectories(
  * This mirrors OpenCode's bash behavior: best-effort extraction for path-aware
  * commands so external_directory can be enforced for command arguments, not just workdir.
  */
+const LOCATION_COMMANDS = new Set([
+  "cd",
+  "chdir",
+  "set-location",
+  "sl",
+  "push-location",
+  "pushd",
+]);
+
 export function extractPowerShellCommandDirectories(
   command: string,
   cwd: string
@@ -152,6 +175,10 @@ export function extractPowerShellCommandDirectories(
   const tokens = tokenizePowerShell(command);
   const segments = splitCommandSegments(tokens);
   const result = new Set<string>();
+  // Track the current directory across segments so that
+  // `Set-Location C:\Windows; Get-Content .\x` resolves `.\x` against
+  // C:\Windows, not against the spawn workdir.
+  let current = cwd;
 
   for (const segment of segments) {
     const commandInfo = parseSegment(segment);
@@ -161,13 +188,17 @@ export function extractPowerShellCommandDirectories(
     if (!PATH_AWARE_COMMANDS.has(commandName)) continue;
 
     let expectation: ParameterExpectation = "none";
+    let firstPathArg: string | null = null;
     for (const arg of args) {
       const stripped = stripOuterQuotes(arg);
       if (!stripped) continue;
 
       if (expectation === "path") {
-        const resolved = resolvePathLike(cwd, stripped);
-        if (resolved) result.add(resolveDirectoryTarget(resolved));
+        const resolved = resolvePathLike(current, stripped);
+        if (resolved) {
+          result.add(resolveDirectoryTarget(resolved));
+          if (firstPathArg === null) firstPathArg = resolved;
+        }
         expectation = "none";
         continue;
       }
@@ -180,8 +211,11 @@ export function extractPowerShellCommandDirectories(
       if (stripped.startsWith("-")) {
         const inlinePath = parseInlinePathParameter(stripped);
         if (inlinePath) {
-          const resolved = resolvePathLike(cwd, inlinePath);
-          if (resolved) result.add(resolveDirectoryTarget(resolved));
+          const resolved = resolvePathLike(current, inlinePath);
+          if (resolved) {
+            result.add(resolveDirectoryTarget(resolved));
+            if (firstPathArg === null) firstPathArg = resolved;
+          }
           expectation = "none";
           continue;
         }
@@ -197,8 +231,16 @@ export function extractPowerShellCommandDirectories(
         continue;
       }
 
-      const resolved = resolvePathLike(cwd, stripped);
-      if (resolved) result.add(resolveDirectoryTarget(resolved));
+      const resolved = resolvePathLike(current, stripped);
+      if (resolved) {
+        result.add(resolveDirectoryTarget(resolved));
+        if (firstPathArg === null) firstPathArg = resolved;
+      }
+    }
+
+    // Location-changing commands update the tracked cwd for later segments.
+    if (LOCATION_COMMANDS.has(commandName) && firstPathArg) {
+      current = firstPathArg;
     }
   }
 
@@ -391,10 +433,13 @@ export function resolveWorkdir(
   workdirArg?: string
 ): string {
   const rawWorkdir = workdirArg ?? ".";
-  if (path.isAbsolute(rawWorkdir)) {
-    return path.normalize(rawWorkdir);
-  }
-  return path.resolve(contextDirectory, rawWorkdir);
+  const resolved =
+    path.isAbsolute(rawWorkdir)
+      ? path.normalize(rawWorkdir)
+      : path.resolve(contextDirectory, rawWorkdir);
+  // Resolve junctions/symlinks where possible so a workdir that is a link
+  // pointing outside the project is seen (and prompted for) as external.
+  return realpathBestEffort(resolved);
 }
 
 /**
@@ -413,9 +458,15 @@ export function isWithinBoundary(
   resolvedPath: string,
   allowedRoots: readonly string[]
 ): boolean {
-  const normalizedPath = path.normalize(resolvedPath);
+  // Windows filesystems are case-insensitive; compare accordingly there.
+  const ci = process.platform === "win32";
+  const normalizeForCompare = (p: string) => {
+    const n = path.normalize(p);
+    return ci ? n.toLowerCase() : n;
+  };
+  const normalizedPath = normalizeForCompare(resolvedPath);
   return allowedRoots.some((root) => {
-    const normalizedRoot = path.normalize(root);
+    const normalizedRoot = normalizeForCompare(root);
 
     // Exact match
     if (normalizedPath === normalizedRoot) {
@@ -423,7 +474,7 @@ export function isWithinBoundary(
     }
 
     // Root "/" allows everything on Unix
-    if (normalizedRoot === "/") {
+    if (path.normalize(root) === "/") {
       return true;
     }
 
@@ -470,7 +521,7 @@ export function buildAllowedRoots(
   for (const candidate of [sessionDirectory, worktree]) {
     if (typeof candidate !== "string" || candidate.length === 0) continue;
 
-    const normalized = path.normalize(candidate);
+    const normalized = path.normalize(realpathBestEffort(candidate));
     if (isFilesystemRoot(normalized)) continue;
     if (!roots.includes(normalized)) roots.push(normalized);
   }

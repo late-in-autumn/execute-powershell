@@ -25,6 +25,17 @@ describe("extractPowerShellCommandDirectories", () => {
     expect(dirs).toContain(path.dirname(path.resolve(cwd, "./logs/app.log")));
   });
 
+  it("tracks Set-Location across segments so later paths resolve against the new cwd", () => {
+    const sub = path.join(cwd, "sub");
+    // Without tracking, ./f.txt would resolve against cwd; with tracking it
+    // resolves against cwd/sub.
+    const dirs = extractPowerShellCommandDirectories("Set-Location ./sub; Get-Content ./f.txt", cwd);
+
+    expect(dirs).toContain(sub);
+    // without tracking, ./f.txt would resolve against the original cwd
+    expect(dirs).not.toContain(path.normalize(cwd));
+  });
+
   it("extracts inline path parameters", () => {
     const dirs = extractPowerShellCommandDirectories(
       `Get-Content -Path:${externalFile}`,

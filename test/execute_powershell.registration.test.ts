@@ -2,6 +2,7 @@ import { describe, it, expect, afterEach, spyOn } from "bun:test";
 import path from "node:path";
 import { parseMetadataFooter } from "../src/tools/metadata.js";
 import * as powershellExe from "../src/tools/powershell_exe.js";
+import { EXECUTE_POWERSHELL_DESCRIPTION } from "../src/tools/execute_powershell.js";
 import { createTestTool, mockBunSpawn, TEST_DIR } from "./helpers/v2.js";
 
 describe("tool registration", () => {
@@ -16,7 +17,13 @@ describe("tool registration", () => {
     const { tool } = createTestTool();
 
     expect(tool.name).toBe("execute_powershell");
-    expect(tool.description).toBe("Execute PowerShell commands on Windows");
+    expect(tool.description).toBe(EXECUTE_POWERSHELL_DESCRIPTION);
+    // The description documents PowerShell 7 semantics at the tool boundary.
+    expect(tool.description).toContain("pwsh 7.4+");
+    expect(tool.description).toContain("-EncodedCommand");
+    expect(tool.description).toContain("$ErrorActionPreference='Stop'");
+    expect(tool.description).toContain("ParseInput");
+    expect(tool.description).toContain("not Bash");
     expect(tool.input).toBeDefined();
     expect(typeof tool.execute).toBe("function");
   });
