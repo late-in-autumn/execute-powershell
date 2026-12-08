@@ -1,128 +1,83 @@
-import { describe, it, expect, mock, beforeEach, afterEach } from "bun:test";
-import { z } from "zod";
-import { argsSchema, execute_powershell } from "../src/tools/execute_powershell";
+import { describe, it, expect, afterEach } from "bun:test";
+import path from "node:path";
+import { inputSchema } from "../src/tools/execute_powershell.js";
 import { parseMetadataFooter } from "../src/tools/metadata.js";
+import { createTestTool, mockBunSpawn, TEST_DIR } from "./helpers/v2.js";
 
-const schema = z.object(argsSchema);
-
-// Helper function to create a readable stream from string
-function createStreamFromString(text: string): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(text));
-      controller.close();
-    },
-  });
-}
-
-// Helper function to setup Bun.spawn mock
-function setupSpawnMock(expectedOutput: string, exitCode: number = 0) {
-  return mock(() => {
-    return {
-      stdout: createStreamFromString(expectedOutput),
-      stderr: createStreamFromString(""),
-      stdin: { write: () => {} },
-      exited: Promise.resolve(exitCode),
-      pid: 12345,
-    } as unknown as ReturnType<typeof Bun.spawn>;
-  });
-}
+const explicitDir =
+  process.platform === "win32" ? "C:\\explicit\\path" : "/explicit/path";
 
 describe("workdir argument schema", () => {
   it("accepts workdir when provided", () => {
-    const result = schema.parse({
+    const result = inputSchema.parse({
       command: "echo test",
       description: "test command",
-      workdir: "/custom/path",
+      workdir: explicitDir,
     });
-    expect(result.workdir).toBe("/custom/path");
+
+    expect(result.workdir).toBe(explicitDir);
   });
 
   it("accepts omitted workdir", () => {
-    const result = schema.parse({
+    const result = inputSchema.parse({
       command: "echo test",
       description: "test command",
     });
+
     expect(result.workdir).toBeUndefined();
   });
 });
 
 describe("workdir runtime default behavior", () => {
-  let originalBunSpawn: typeof Bun.spawn;
-
-  beforeEach(() => {
-    originalBunSpawn = Bun.spawn;
-  });
+  let restoreSpawn: (() => void) | undefined;
 
   afterEach(() => {
-    (Bun as unknown as { spawn: typeof originalBunSpawn }).spawn = originalBunSpawn;
+    restoreSpawn?.();
+    restoreSpawn = undefined;
   });
 
-  it("defaults workdir to context.directory when omitted", async () => {
-    // Mock Bun.spawn
-    (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupSpawnMock("Executed in: /project/root");
+  it("defaults workdir to the session directory when omitted", async () => {
+    restoreSpawn = mockBunSpawn({ stdout: "Executed" });
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-    const abortController = new AbortController();
-    const mockContext = {
-      sessionID: "test-session",
-      messageID: "test-message",
-      agent: "test-agent",
-      directory: "/project/root",
-      worktree: "/project",
-      abort: abortController.signal,
-      metadata: () => {},
-      ask: async () => {},
-    };
-
-    const result = await execute_powershell.execute(
-      {
-        command: "echo test",
-        description: "test command",
-      },
-      mockContext as any
+    const result = await tool.execute(
+      { command: "echo test", description: "test command" },
+      context
     );
 
-    // Verify result contains expected output
-    expect(result).toContain("Executed in: /project/root");
-    
-    // Verify metadata footer contains correct workdir
-    const metadata = parseMetadataFooter(result);
+    expect(result.content).toContain("Executed");
+
+    const metadata = parseMetadataFooter(result.content);
     expect(metadata).not.toBeNull();
-    expect(metadata?.resolvedWorkdir).toBe("/project/root");
+    expect(metadata?.resolvedWorkdir).toBe(path.normalize(TEST_DIR));
   });
 
-  it("preserves explicit workdir argument value", async () => {
-    // Mock Bun.spawn
-    (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupSpawnMock("Executed in: /explicit/path");
+  it("preserves an explicit workdir argument", async () => {
+    restoreSpawn = mockBunSpawn({ stdout: "Executed" });
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-    const abortController = new AbortController();
-    const mockContext = {
-      sessionID: "test-session",
-      messageID: "test-message",
-      agent: "test-agent",
-      directory: "/project/root",
-      worktree: "/project",
-      abort: abortController.signal,
-      metadata: () => {},
-      ask: async () => {},
-    };
-
-    const result = await execute_powershell.execute(
-      {
-        command: "echo test",
-        description: "test command",
-        workdir: "/explicit/path",
-      },
-      mockContext as any
+    const result = await tool.execute(
+      { command: "echo test", description: "test command", workdir: explicitDir },
+      context
     );
 
-    // Verify result contains expected output
-    expect(result).toContain("Executed in: /explicit/path");
-    
-    // Verify metadata footer contains correct workdir
-    const metadata = parseMetadataFooter(result);
+    expect(result.content).toContain("Executed");
+
+    const metadata = parseMetadataFooter(result.content);
     expect(metadata).not.toBeNull();
-    expect(metadata?.resolvedWorkdir).toBe("/explicit/path");
+    expect(metadata?.resolvedWorkdir).toBe(path.normalize(explicitDir));
+  });
+
+  it("resolves a relative workdir against the session directory", async () => {
+    restoreSpawn = mockBunSpawn({ stdout: "Executed" });
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
+
+    const result = await tool.execute(
+      { command: "echo test", description: "test command", workdir: "./src" },
+      context
+    );
+
+    const metadata = parseMetadataFooter(result.content);
+    expect(metadata?.resolvedWorkdir).toBe(path.resolve(TEST_DIR, "src"));
   });
 });

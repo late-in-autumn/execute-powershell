@@ -1,103 +1,55 @@
-import { describe, it, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
-import { ExecutePowerShellPlugin } from "../src/index";
-import type { ToolDefinition } from "@opencode-ai/plugin";
+import { describe, it, expect, afterEach, spyOn } from "bun:test";
+import path from "node:path";
 import { parseMetadataFooter } from "../src/tools/metadata.js";
 import * as powershellExe from "../src/tools/powershell_exe.js";
-
-// Helper function to create a readable stream from string
-function createStreamFromString(text: string): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(text));
-      controller.close();
-    },
-  });
-}
-
-// Helper function to setup Bun.spawn mock
-function setupSpawnMock(expectedOutput: string, exitCode: number = 0) {
-  return mock(() => {
-    return {
-      stdout: createStreamFromString(expectedOutput),
-      stderr: createStreamFromString(""),
-      stdin: { write: () => {} },
-      exited: Promise.resolve(exitCode),
-      pid: 12345,
-    } as unknown as ReturnType<typeof Bun.spawn>;
-  });
-}
+import { createTestTool, mockBunSpawn, TEST_DIR } from "./helpers/v2.js";
 
 describe("tool registration", () => {
-  let originalBunSpawn: typeof Bun.spawn;
-
-  beforeEach(() => {
-    originalBunSpawn = Bun.spawn;
-  });
+  let restoreSpawn: (() => void) | undefined;
 
   afterEach(() => {
-    (Bun as unknown as { spawn: typeof originalBunSpawn }).spawn = originalBunSpawn;
+    restoreSpawn?.();
+    restoreSpawn = undefined;
   });
 
-  it("plugin registers execute_powershell tool", async () => {
-    const hooks = await ExecutePowerShellPlugin({
-      client: {} as any,
-      project: {} as any,
-      directory: "",
-      worktree: "",
-      serverUrl: new URL("http://localhost"),
-      $: {} as any,
-    });
+  it("registers execute_powershell with name, description and input schema", () => {
+    const { tool } = createTestTool();
 
-    expect(hooks.tool).toBeDefined();
-    expect(hooks.tool?.execute_powershell).toBeDefined();
+    expect(tool.name).toBe("execute_powershell");
+    expect(tool.description).toBe("Execute PowerShell commands on Windows");
+    expect(tool.input).toBeDefined();
+    expect(typeof tool.execute).toBe("function");
   });
 
-  it("execute_powershell is a ToolDefinition", async () => {
-    const hooks = await ExecutePowerShellPlugin({
-      client: {} as any,
-      project: {} as any,
-      directory: "",
-      worktree: "",
-      serverUrl: new URL("http://localhost"),
-      $: {} as any,
-    });
+  it("input schema applies the timeout default and keeps workdir optional", () => {
+    const { tool } = createTestTool();
 
-    const toolDef = hooks.tool?.execute_powershell as ToolDefinition;
-    expect(toolDef.description).toBeDefined();
-    expect(toolDef.args).toBeDefined();
-    expect(typeof toolDef.execute).toBe("function");
+    const parsed = tool.input.parse({ command: "Get-Date", description: "date" });
+
+    expect(parsed.timeout_ms).toBe(120000);
+    expect(parsed.workdir).toBeUndefined();
   });
 
-  it("execute_powershell execute handler returns string with metadata footer", async () => {
-    // Mock Bun.spawn to return expected output
-    (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupSpawnMock("Executed in: /test/dir");
+  it("execute returns content with a metadata footer", async () => {
+    restoreSpawn = mockBunSpawn({ stdout: "Executed" });
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-    const hooks = await ExecutePowerShellPlugin({
-      client: {} as any,
-      project: {} as any,
-      directory: "",
-      worktree: "",
-      serverUrl: new URL("http://localhost"),
-      $: {} as any,
-    });
-
-    const toolDef = hooks.tool?.execute_powershell as ToolDefinition;
-    const result = await toolDef.execute(
-      { command: "echo test", description: "test", timeout_ms: 5000 },
-      { sessionID: "test", messageID: "test", agent: "test", directory: "/test/dir", worktree: "", abort: new AbortController().signal, metadata: () => {}, ask: async () => {} }
+    const result = await tool.execute(
+      { command: "Write-Output test", description: "test", timeout_ms: 5000 },
+      context
     );
 
-    // Verify result contains expected output
-    expect(result).toContain("Executed in: /test/dir");
-    
-    // Verify metadata footer is present and valid
-    const metadata = parseMetadataFooter(result);
+    expect(result.content).toContain("Executed");
+
+    const metadata = parseMetadataFooter(result.content);
     expect(metadata).not.toBeNull();
     expect(metadata?.exitCode).toBe(0);
-    expect(metadata?.resolvedWorkdir).toBe("/test/dir");
-    expect(metadata?.shell).toBeDefined();
     expect(metadata?.endedBy).toBe("exit");
+    expect(metadata?.resolvedWorkdir).toBe(path.normalize(TEST_DIR));
+    expect(metadata?.shell).toBeDefined();
+
+    // The structured result metadata mirrors the footer.
+    expect(result.metadata).toEqual(metadata);
   });
 
   it("returns error output with metadata when executable resolution fails", async () => {
@@ -106,32 +58,16 @@ describe("tool registration", () => {
     });
 
     try {
-      const hooks = await ExecutePowerShellPlugin({
-        client: {} as any,
-        project: {} as any,
-        directory: "",
-        worktree: "",
-        serverUrl: new URL("http://localhost"),
-        $: {} as any,
-      });
+      const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-      const toolDef = hooks.tool?.execute_powershell as ToolDefinition;
-      const result = await toolDef.execute(
+      const result = await tool.execute(
         { command: "echo test", description: "test", timeout_ms: 5000 },
-        {
-          sessionID: "test",
-          messageID: "test",
-          agent: "test",
-          directory: "/test/dir",
-          worktree: "",
-          abort: new AbortController().signal,
-          metadata: () => {},
-          ask: async () => {},
-        }
+        context
       );
 
-      expect(result).toContain("PowerShell not found");
-      const metadata = parseMetadataFooter(result);
+      expect(result.content).toContain("PowerShell not found");
+
+      const metadata = parseMetadataFooter(result.content);
       expect(metadata).not.toBeNull();
       expect(metadata?.exitCode).toBe(-1);
       expect(metadata?.shell).toBe("unknown");

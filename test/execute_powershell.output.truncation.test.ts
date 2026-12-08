@@ -1,7 +1,6 @@
-import { describe, it, expect, beforeEach, afterEach, mock, spyOn } from "bun:test";
+import { describe, it, expect, beforeEach, afterEach, spyOn } from "bun:test";
 import { readFile, rm } from "node:fs/promises";
 import path from "node:path";
-import { execute_powershell } from "../src/tools/execute_powershell.js";
 import { parseMetadataFooter } from "../src/tools/metadata.js";
 import {
   truncateToolOutput,
@@ -9,33 +8,12 @@ import {
   resolveToolOutputDir,
 } from "../src/tools/truncation.js";
 import * as powershellExe from "../src/tools/powershell_exe.js";
-
-function createStreamFromString(text: string): ReadableStream<Uint8Array> {
-  const encoder = new TextEncoder();
-  return new ReadableStream({
-    start(controller) {
-      controller.enqueue(encoder.encode(text));
-      controller.close();
-    },
-  });
-}
-
-function createMockContext(overrides?: Partial<{ ask: (req: any) => Promise<void> }>) {
-  return {
-    sessionID: "test-session",
-    messageID: "test-message",
-    agent: "test-agent",
-    directory: "/home/user/project",
-    worktree: "/home/user/project",
-    abort: new AbortController().signal,
-    metadata: () => {},
-    ask: overrides?.ask ?? mock(async () => {}),
-  };
-}
+import { createTestTool, mockBunSpawn, TEST_DIR } from "./helpers/v2.js";
 
 describe("output truncation", () => {
   const tmpDataRoot = path.join(process.cwd(), "tmp", "truncation-test-data");
   let originalDataDirEnv: string | undefined;
+  let restoreSpawn: (() => void) | undefined;
 
   beforeEach(async () => {
     originalDataDirEnv = process.env.OPENCODE_PLUGIN_DATA_DIR;
@@ -44,6 +22,8 @@ describe("output truncation", () => {
   });
 
   afterEach(async () => {
+    restoreSpawn?.();
+    restoreSpawn = undefined;
     if (originalDataDirEnv === undefined) {
       delete process.env.OPENCODE_PLUGIN_DATA_DIR;
     } else {
@@ -160,7 +140,6 @@ describe("output truncation", () => {
   });
 
   it("returns truncated preview with metadata footer and outputPath", async () => {
-    const originalBunSpawn = Bun.spawn;
     const resolverSpy = spyOn(
       powershellExe,
       "resolvePowerShellExecutable"
@@ -170,40 +149,34 @@ describe("output truncation", () => {
     });
 
     const longOutput = Array.from({ length: 2500 }, (_, i) => `LONG_LINE_${i}`).join("\n");
-    (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = mock(() => {
-      return {
-        stdout: createStreamFromString(longOutput),
-        stderr: createStreamFromString(""),
-        stdin: { write: () => {} },
-        exited: Promise.resolve(0),
-        pid: 4242,
-      } as unknown as ReturnType<typeof Bun.spawn>;
-    });
+    restoreSpawn = mockBunSpawn({ stdout: longOutput, pid: 4242 });
 
     try {
-      const result = await execute_powershell.execute(
+      const { tool, context } = createTestTool({ directory: TEST_DIR });
+
+      const result = await tool.execute(
         {
           command: "Write-Output 'test'",
           description: "Produce long output",
           timeout_ms: 30000,
         },
-        createMockContext() as any
+        context
       );
 
-      expect(result).toContain("The tool call succeeded but the output was truncated");
-      expect(result.endsWith("</powershell_metadata>")).toBe(true);
+      expect(result.content).toContain("The tool call succeeded but the output was truncated");
+      expect(result.content.endsWith("</powershell_metadata>")).toBe(true);
 
-      const metadata = parseMetadataFooter(result);
+      const metadata = parseMetadataFooter(result.content);
       expect(metadata).not.toBeNull();
       expect(metadata?.truncated).toBe(true);
       expect(typeof metadata?.outputPath).toBe("string");
+      expect(result.metadata.truncated).toBe(true);
 
       const saved = await readFile(metadata!.outputPath!, "utf-8");
       expect(saved).toBe(longOutput);
-      expect(result).not.toContain("LONG_LINE_2499");
+      expect(result.content).not.toContain("LONG_LINE_2499");
     } finally {
       resolverSpy.mockRestore();
-      (Bun as unknown as { spawn: typeof originalBunSpawn }).spawn = originalBunSpawn;
     }
   });
 
@@ -216,20 +189,22 @@ describe("output truncation", () => {
     });
 
     try {
-      const result = await execute_powershell.execute(
+      const { tool, context } = createTestTool({ directory: TEST_DIR });
+
+      const result = await tool.execute(
         {
           command: "Write-Output 'test'",
           description: "Produce long error output",
           timeout_ms: 30000,
         },
-        createMockContext() as any
+        context
       );
 
-      const metadata = parseMetadataFooter(result);
+      const metadata = parseMetadataFooter(result.content);
       expect(metadata).not.toBeNull();
       expect(metadata?.truncated).toBe(true);
       expect(typeof metadata?.outputPath).toBe("string");
-      expect(result).toContain("bytes truncated...");
+      expect(result.content).toContain("bytes truncated...");
     } finally {
       resolverSpy.mockRestore();
     }

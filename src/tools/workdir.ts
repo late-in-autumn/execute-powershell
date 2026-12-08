@@ -1,7 +1,36 @@
 import path from "path";
 import { statSync } from "node:fs";
 import os from "node:os";
-import type { ToolContext } from "@opencode-ai/plugin/tool";
+import type { PluginContext, ToolExecContext } from "./runtime.js";
+import type { ExternalDirectoryApprovals } from "./approvals.js";
+import { markExternalDirectoryMetadata } from "./permission_hook.js";
+
+/**
+ * Collects the resolved paths that fall outside the allowed boundary.
+ *
+ * Paths are normalized and deduplicated; an empty result means no
+ * `external_directory` check is needed.
+ */
+export function findExternalDirectories(
+  resolvedPaths: readonly string[],
+  allowedRoots: readonly string[]
+): string[] {
+  const externalDirs = new Set<string>();
+
+  for (const p of resolvedPaths) {
+    const normalized = path.normalize(p);
+    if (!isWithinBoundary(normalized, allowedRoots)) {
+      externalDirs.add(normalized);
+    }
+  }
+
+  return Array.from(externalDirs);
+}
+
+/** Builds the recursive globs OpenCode matches `external_directory` rules against. */
+export function toExternalDirectoryGlobs(dirs: readonly string[]): string[] {
+  return dirs.map((dir) => dir.replace(/\\/g, "/") + "/**");
+}
 
 const PATH_AWARE_COMMANDS = new Set([
   "cd",
@@ -62,55 +91,51 @@ const NO_VALUE_SWITCHES = new Set([
 type ParameterExpectation = "none" | "path" | "skip";
 
 /**
- * Asks for external_directory permission if the resolved workdir is outside the allowed boundary.
+ * Asks for external_directory permission for one or more resolved paths.
  *
- * Rules:
- * 1. Build allowed roots from context
- * 2. Check if resolvedWorkdir is within boundary
- * 3. If outside: call context.ask() with permission "external_directory" and glob pattern
- * 4. If inside: return without asking (no-op)
+ * All paths are normalized and deduplicated before the permission check.
+ * Only paths outside the allowed boundary trigger a permission prompt.
  *
+ * The assert carries metadata that marks it as this plugin's boundary check, so
+ * the evaluate hook can force an approval prompt: V2 allows external
+ * directories by default, which would otherwise make this check inert. When a
+ * `projectKey` is supplied it travels in the same metadata, letting the
+ * permission event watcher record an `always` reply against that project.
+ *
+ * No `save` patterns are passed. The engine's saved rules apply to every tool's
+ * `external_directory` checks, while this plugin's approvals are scoped to its
+ * own boundary checks and are stored per project instead.
+ *
+ * @param ctx - The plugin context
  * @param context - The tool execution context
- * @param resolvedWorkdir - The absolute, normalized workdir path
+ * @param resolvedPaths - Absolute, normalized paths the command may touch
+ * @param allowedRoots - Boundary roots that do not require permission
+ * @param options - Project scope and approvals store for durable approvals
  */
-export async function askExternalDirectoryIfRequired(
-  context: ToolContext,
-  resolvedWorkdir: string
+export async function assertExternalDirectories(
+  ctx: PluginContext,
+  context: ToolExecContext,
+  resolvedPaths: string[],
+  allowedRoots: string[],
+  options: { projectKey?: string; approvals?: ExternalDirectoryApprovals } = {}
 ): Promise<void> {
-  await askExternalDirectoriesIfRequired(context, [resolvedWorkdir]);
-}
+  const externalDirs = findExternalDirectories(resolvedPaths, allowedRoots);
+  if (externalDirs.length === 0) return;
 
-/**
- * Ask external_directory permission for one or more resolved directories/paths.
- *
- * All paths are normalized and deduplicated before permission check.
- * Only paths outside project/worktree boundary trigger a permission prompt.
- */
-export async function askExternalDirectoriesIfRequired(
-  context: ToolContext,
-  resolvedPaths: string[]
-): Promise<void> {
-  const allowedRoots = buildAllowedRoots(context);
-  const externalDirs = new Set<string>();
+  const globPatterns = toExternalDirectoryGlobs(externalDirs);
 
-  for (const p of resolvedPaths) {
-    const normalized = path.normalize(p);
-    if (!isWithinBoundary(normalized, allowedRoots)) {
-      externalDirs.add(normalized);
-    }
+  if (options.approvals && options.projectKey) {
+    // Load before asserting so the evaluate hook sees stored approvals.
+    await options.approvals.load(options.projectKey);
   }
 
-  if (externalDirs.size === 0) return;
-
-  const globPatterns = Array.from(externalDirs).map(
-    (dir) => dir.replace(/\\/g, "/") + "/**"
-  );
-
-  await context.ask({
-    permission: "external_directory",
-    patterns: globPatterns,
-    always: globPatterns,
-    metadata: {},
+  await ctx.permission.assert({
+    sessionID: context.sessionID,
+    agent: context.agent,
+    action: "external_directory",
+    resources: globPatterns,
+    metadata: markExternalDirectoryMetadata(allowedRoots, options.projectKey),
+    source: { type: "tool", messageID: context.messageID, id: context.id },
   });
 }
 
@@ -386,7 +411,7 @@ export function resolveWorkdir(
  */
 export function isWithinBoundary(
   resolvedPath: string,
-  allowedRoots: string[]
+  allowedRoots: readonly string[]
 ): boolean {
   const normalizedPath = path.normalize(resolvedPath);
   return allowedRoots.some((root) => {
@@ -412,19 +437,43 @@ export function isWithinBoundary(
 }
 
 /**
- * Builds the list of allowed boundary roots from the tool context.
+ * Reports whether a path is a filesystem or drive root (`/`, `C:\`, a UNC share root).
  *
- * Rules:
- * 1. Always include context.directory
- * 2. Include context.worktree only if it's not "/"
- *
- * @param context - The tool context containing directory and worktree information
- * @returns Array of allowed root paths
+ * Such a root must never be treated as an internal boundary root: it would make
+ * every path on that volume internal and render the check vacuous.
  */
-export function buildAllowedRoots(context: ToolContext): string[] {
-  const roots = [context.directory];
-  if (context.worktree && context.worktree !== "/") {
-    roots.push(context.worktree);
+export function isFilesystemRoot(candidate: string): boolean {
+  const normalized = path.normalize(candidate);
+  return path.parse(normalized).root === normalized;
+}
+
+/**
+ * Builds the list of allowed boundary roots for a tool call.
+ *
+ * Roots come from the **session** only: its active directory and, when it can
+ * be detected, its project worktree root. The plugin instance's own location is
+ * deliberately excluded — it is not necessarily where the session lives.
+ *
+ * Filesystem and drive roots are dropped, mirroring V1's refusal to treat a
+ * root worktree (`/`) as internal.
+ *
+ * @param sessionDirectory - The session's active directory
+ * @param worktree - The session's project worktree root, if known
+ * @returns Array of allowed root paths (absolute, normalized)
+ */
+export function buildAllowedRoots(
+  sessionDirectory: string,
+  worktree?: string
+): string[] {
+  const roots: string[] = [];
+
+  for (const candidate of [sessionDirectory, worktree]) {
+    if (typeof candidate !== "string" || candidate.length === 0) continue;
+
+    const normalized = path.normalize(candidate);
+    if (isFilesystemRoot(normalized)) continue;
+    if (!roots.includes(normalized)) roots.push(normalized);
   }
+
   return roots;
 }

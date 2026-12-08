@@ -18,10 +18,17 @@ describe("package manifest", () => {
   it("pins correct dependency versions", () => {
     const pkg = JSON.parse(readFileSync(packageJsonPath, "utf-8"));
 
-    expect(pkg.dependencies?.["@opencode-ai/plugin"]).toBe("1.2.10");
+    expect(pkg.dependencies?.["@opencode/plugin"]).toBe("2.4.6");
     expect(pkg.dependencies?.zod).toBe("4.3.6");
     expect(pkg.devDependencies?.typescript).toBe("5.9.3");
     expect(pkg.devDependencies?.["@types/bun"]).toBe("1.3.9");
+  });
+
+  it("does not depend on the V1 plugin package", () => {
+    const pkg = JSON.parse(readFileSync(packageJsonPath, "utf-8"));
+
+    expect(pkg.dependencies?.["@opencode-ai/plugin"]).toBeUndefined();
+    expect(pkg.devDependencies?.["@opencode-ai/plugin"]).toBeUndefined();
   });
 
   it("has required scripts", () => {

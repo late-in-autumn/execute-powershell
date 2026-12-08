@@ -120,4 +120,54 @@ describe("createTerminationSignal", () => {
       expect(signal.getEndedBy()).toBe("timeout");
     });
   });
+
+  describe("dispose", () => {
+    it("clears the timeout timer", async () => {
+      const signal = createTerminationSignal(undefined, 50);
+
+      signal.dispose();
+      await new Promise((resolve) => setTimeout(resolve, 120));
+
+      expect(signal.signal.aborted).toBe(false);
+      expect(signal.getEndedBy()).toBe("exit");
+    });
+
+    it("detaches the context abort listener", () => {
+      const contextController = new AbortController();
+      const signal = createTerminationSignal(contextController.signal, 5000);
+
+      signal.dispose();
+      contextController.abort();
+
+      expect(signal.signal.aborted).toBe(false);
+      expect(signal.getEndedBy()).toBe("exit");
+    });
+
+    it("is idempotent", () => {
+      const signal = createTerminationSignal(undefined, 5000);
+
+      signal.dispose();
+      expect(() => signal.dispose()).not.toThrow();
+    });
+
+    it("is a no-op for an already aborted context", () => {
+      const contextController = new AbortController();
+      contextController.abort();
+
+      const signal = createTerminationSignal(contextController.signal, 5000);
+
+      expect(() => signal.dispose()).not.toThrow();
+      expect(signal.getEndedBy()).toBe("abort");
+    });
+
+    it("does not change an already settled timeout", async () => {
+      const signal = createTerminationSignal(undefined, 50);
+
+      await new Promise((resolve) => setTimeout(resolve, 120));
+      signal.dispose();
+
+      expect(signal.getEndedBy()).toBe("timeout");
+      expect(signal.signal.aborted).toBe(true);
+    });
+  });
 });

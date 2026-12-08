@@ -1,39 +1,17 @@
 import { describe, it, expect } from "bun:test";
-import { ExecutePowerShellPlugin } from "../dist/index.js";
+import plugin, { ExecutePowerShellPlugin } from "../dist/index.js";
 
 describe("package exports", () => {
-  it("exports ExecutePowerShellPlugin from dist/index.js", () => {
-    expect(ExecutePowerShellPlugin).toBeDefined();
+  it("default-exports the plugin definition from dist/index.js", () => {
+    expect(plugin).toBeDefined();
+    expect(plugin).toBe(ExecutePowerShellPlugin);
   });
 
-  it("ExecutePowerShellPlugin is a function", () => {
-    expect(typeof ExecutePowerShellPlugin).toBe("function");
+  it("exposes a stable plugin id", () => {
+    expect(plugin.id).toBe("execute-powershell");
   });
 
-  it("ExecutePowerShellPlugin is async callable", async () => {
-    const result = await ExecutePowerShellPlugin({
-      client: {} as any,
-      project: {} as any,
-      directory: "",
-      worktree: "",
-      serverUrl: new URL("http://localhost"),
-      $: {} as any,
-    });
-    expect(result).toBeDefined();
-    expect(typeof result).toBe("object");
-  });
-
-  it("ExecutePowerShellPlugin returns a plugin with tool property", async () => {
-    const result = await ExecutePowerShellPlugin({
-      client: {} as any,
-      project: {} as any,
-      directory: "",
-      worktree: "",
-      serverUrl: new URL("http://localhost"),
-      $: {} as any,
-    });
-    expect(result.tool).toBeDefined();
-    expect(result.tool!.execute_powershell).toBeDefined();
-    expect(typeof result.tool!.execute_powershell).toBe("object");
+  it("exposes a setup function", () => {
+    expect(typeof plugin.setup).toBe("function");
   });
 });

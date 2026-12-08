@@ -1,8 +1,8 @@
-import { tool, type ToolContext, type ToolDefinition } from "@opencode-ai/plugin/tool";
 import { z } from "zod";
-import { askExecutePowerShellPermission } from "./permissions.js";
+import { assertExecutePowerShellPermission } from "./permissions.js";
 import {
-  askExternalDirectoriesIfRequired,
+  assertExternalDirectories,
+  buildAllowedRoots,
   extractPowerShellCommandDirectories,
   resolveWorkdir,
 } from "./workdir.js";
@@ -11,122 +11,160 @@ import { resolvePowerShellExecutable } from "./powershell_exe.js";
 import { spawnPowerShell, createTerminationSignal, terminateProcessTree } from "./process.js";
 import { collectCombinedOutput } from "./output.js";
 import { truncateToolOutput } from "./truncation.js";
+import {
+  resolveSessionBoundary,
+  type PluginContext,
+  type ToolExecContext,
+} from "./runtime.js";
+import type { ExternalDirectoryApprovals } from "./approvals.js";
 
 const argsSchema = {
-  command: z.string(),
+  command: z.string().min(1),
   description: z.string(),
   timeout_ms: z.number().int().min(0).default(120000),
   workdir: z.string().optional(),
 } as const;
 
-type ArgsType = {
-  command: string;
-  description: string;
-  timeout_ms?: number;
-  workdir?: string;
-};
+/** V2 tool input schema (a Standard Schema, so Zod works directly). */
+export const inputSchema = z.object(argsSchema);
 
-export const execute_powershell: ToolDefinition = tool({
-  description: "Execute PowerShell commands on Windows",
-  args: argsSchema as any,
-  async execute(args: ArgsType, context: ToolContext) {
-    await askExecutePowerShellPermission(context, args.command);
-    const resolvedWorkdir = resolveWorkdir(context.directory, args.workdir);
-    const commandDirectories = extractPowerShellCommandDirectories(
-      args.command,
-      resolvedWorkdir
-    );
-    await askExternalDirectoriesIfRequired(context, [
-      resolvedWorkdir,
-      ...commandDirectories,
-    ]);
-    const timeoutMs = args.timeout_ms ?? 120000;
-    const { signal, getEndedBy } = createTerminationSignal(
-      context.abort,
-      timeoutMs
-    );
-    const startTime = Date.now();
-    let exitCode = 0;
-    let shell = "unknown";
-    let proc: ReturnType<typeof spawnPowerShell> | undefined;
-    let terminationPromise: Promise<void> | undefined;
+type ArgsType = z.infer<typeof inputSchema>;
 
-    const requestTermination = () => {
-      if (!proc?.pid || terminationPromise) return;
-      terminationPromise = terminateProcessTree(proc.pid).catch(() => {});
-    };
+export const EXECUTE_POWERSHELL_DESCRIPTION = "Execute PowerShell commands on Windows";
 
-    try {
-      const exe = resolvePowerShellExecutable();
-      shell = exe.kind;
+/**
+ * Builds the V2 tool definition for `execute_powershell`.
+ *
+ * The tool closes over the plugin context because V2 executors only receive the
+ * call context (session, agent, message, call ID and abort signal); permission
+ * checks and session lookups go through the plugin context.
+ */
+export function createExecutePowerShellTool(
+  ctx: PluginContext,
+  options: { approvals: ExternalDirectoryApprovals }
+) {
+  return {
+    name: "execute_powershell",
+    description: EXECUTE_POWERSHELL_DESCRIPTION,
+    input: inputSchema,
+    async execute(args: ArgsType, context: ToolExecContext) {
+      // Resolve the session boundary first: if the session's directory cannot be
+      // determined the call must fail before anything is prompted or spawned.
+      const boundary = await resolveSessionBoundary(ctx, context);
+      const allowedRoots = buildAllowedRoots(boundary.directory, boundary.worktree);
 
-      proc = spawnPowerShell({
-        exePath: exe.path,
-        command: args.command,
-        cwd: resolvedWorkdir,
-        signal,
-      });
+      await assertExecutePowerShellPermission(ctx, context, args.command);
 
-      if (signal.aborted) {
-        requestTermination();
-      } else {
-        signal.addEventListener("abort", requestTermination, { once: true });
-      }
+      const resolvedWorkdir = resolveWorkdir(boundary.directory, args.workdir);
+      const commandDirectories = extractPowerShellCommandDirectories(
+        args.command,
+        resolvedWorkdir
+      );
+      await assertExternalDirectories(
+        ctx,
+        context,
+        [resolvedWorkdir, ...commandDirectories],
+        allowedRoots,
+        { projectKey: boundary.projectKey, approvals: options.approvals }
+      );
 
-      const output = await collectCombinedOutput(proc);
-      exitCode = await proc.exited;
-      const durationMs = Date.now() - startTime;
-      const endedBy = getEndedBy();
+      const timeoutMs = args.timeout_ms ?? 120000;
+      const { signal, getEndedBy, dispose } = createTerminationSignal(
+        context.signal,
+        timeoutMs
+      );
+      const startTime = Date.now();
+      let exitCode = 0;
+      let shell = "unknown";
+      let proc: ReturnType<typeof spawnPowerShell> | undefined;
+      let terminationPromise: Promise<void> | undefined;
 
-      const metadata: PowerShellMetadata = {
-        exitCode,
-        endedBy,
-        shell,
-        resolvedWorkdir,
-        timeoutMs,
-        durationMs,
+      const requestTermination = () => {
+        if (!proc?.pid || terminationPromise) return;
+        terminationPromise = terminateProcessTree(proc.pid).catch(() => {});
       };
 
-      const truncated = await truncateToolOutput(output);
-      if (truncated.truncated) {
-        metadata.truncated = true;
-        metadata.outputPath = truncated.outputPath;
-      }
+      try {
+        const exe = resolvePowerShellExecutable();
+        shell = exe.kind;
 
-      return truncated.content + formatMetadataFooter(metadata);
-    } catch (error) {
-      const durationMs = Date.now() - startTime;
-      const endedBy = getEndedBy();
-      exitCode = endedBy === "timeout" ? 1 : -1;
+        proc = spawnPowerShell({
+          exePath: exe.path,
+          command: args.command,
+          cwd: resolvedWorkdir,
+          signal,
+        });
 
-      const metadata: PowerShellMetadata = {
-        exitCode,
-        endedBy,
-        shell,
-        resolvedWorkdir,
-        timeoutMs,
-        durationMs,
-      };
+        if (signal.aborted) {
+          requestTermination();
+        } else {
+          signal.addEventListener("abort", requestTermination, { once: true });
+        }
 
-      const errorOutput = error instanceof Error ? error.message : String(error);
-      const truncated = await truncateToolOutput(errorOutput);
-      if (truncated.truncated) {
-        metadata.truncated = true;
-        metadata.outputPath = truncated.outputPath;
-      }
+        const output = await collectCombinedOutput(proc);
+        exitCode = await proc.exited;
+        const durationMs = Date.now() - startTime;
+        const endedBy = getEndedBy();
 
-      return truncated.content + formatMetadataFooter(metadata);
-    } finally {
-      signal.removeEventListener("abort", requestTermination);
-      const endedBy = getEndedBy();
-      if ((endedBy === "timeout" || endedBy === "abort") && proc?.pid) {
-        requestTermination();
-        if (terminationPromise) {
-          await terminationPromise;
+        const metadata: PowerShellMetadata = {
+          exitCode,
+          endedBy,
+          shell,
+          resolvedWorkdir,
+          timeoutMs,
+          durationMs,
+        };
+
+        const truncated = await truncateToolOutput(output);
+        if (truncated.truncated) {
+          metadata.truncated = true;
+          metadata.outputPath = truncated.outputPath;
+        }
+
+        return {
+          content: truncated.content + formatMetadataFooter(metadata),
+          metadata,
+        };
+      } catch (error) {
+        const durationMs = Date.now() - startTime;
+        const endedBy = getEndedBy();
+        exitCode = endedBy === "timeout" ? 1 : -1;
+
+        const metadata: PowerShellMetadata = {
+          exitCode,
+          endedBy,
+          shell,
+          resolvedWorkdir,
+          timeoutMs,
+          durationMs,
+        };
+
+        const errorOutput = error instanceof Error ? error.message : String(error);
+        const truncated = await truncateToolOutput(errorOutput);
+        if (truncated.truncated) {
+          metadata.truncated = true;
+          metadata.outputPath = truncated.outputPath;
+        }
+
+        return {
+          content: truncated.content + formatMetadataFooter(metadata),
+          metadata,
+        };
+      } finally {
+        signal.removeEventListener("abort", requestTermination);
+        // Settle the coordinator so a normal exit cannot leave a pending timeout
+        // timer that later flips endedBy and aborts an unwatched controller.
+        dispose();
+        const endedBy = getEndedBy();
+        if ((endedBy === "timeout" || endedBy === "abort") && proc?.pid) {
+          requestTermination();
+          if (terminationPromise) {
+            await terminationPromise;
+          }
         }
       }
-    }
-  },
-});
+    },
+  };
+}
 
 export { argsSchema };

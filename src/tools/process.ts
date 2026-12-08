@@ -20,6 +20,14 @@ export interface TerminationSignal {
   signal: AbortSignal;
   /** Returns how the execution ended: "exit", "timeout", or "abort" */
   getEndedBy: () => "exit" | "timeout" | "abort";
+  /**
+   * Clears the timeout timer and detaches the context abort listener.
+   *
+   * Call this once the work has settled. Without it a normal exit leaves a
+   * pending timer for up to `timeoutMs`, which later flips `endedBy` to
+   * "timeout" and aborts a controller nobody is watching. Safe to call twice.
+   */
+  dispose: () => void;
 }
 
 /**
@@ -36,7 +44,7 @@ export interface TerminationSignal {
  *
  * @param contextAbort - Optional AbortSignal from parent context
  * @param timeoutMs - Timeout in milliseconds (0 disables timeout)
- * @returns TerminationSignal with signal and endedBy tracker
+ * @returns TerminationSignal with signal, endedBy tracker and dispose
  */
 export function createTerminationSignal(
   contextAbort: AbortSignal | undefined,
@@ -47,25 +55,29 @@ export function createTerminationSignal(
     return {
       signal: contextAbort,
       getEndedBy: () => "abort",
+      dispose: () => {},
     };
   }
 
   const controller = new AbortController();
   let endedBy: "exit" | "timeout" | "abort" = "exit";
+  let timeoutId: Timer | undefined;
+  let disposed = false;
 
   // Handle context abort - triggered immediately when parent context cancels
+  const onContextAbort = () => {
+    // Only set if not already decided (first-cause wins)
+    if (endedBy === "exit") {
+      endedBy = "abort";
+      controller.abort();
+    }
+  };
+
   if (contextAbort) {
-    contextAbort.addEventListener("abort", () => {
-      // Only set if not already decided (first-cause wins)
-      if (endedBy === "exit") {
-        endedBy = "abort";
-        controller.abort();
-      }
-    });
+    contextAbort.addEventListener("abort", onContextAbort);
   }
 
   // Handle timeout - only set up if timeoutMs > 0
-  let timeoutId: Timer | undefined;
   if (timeoutMs > 0) {
     timeoutId = setTimeout(() => {
       // Only set if not already decided (first-cause wins)
@@ -78,12 +90,30 @@ export function createTerminationSignal(
 
   // Clean up timeout when signal is aborted (prevents memory leaks)
   controller.signal.addEventListener("abort", () => {
-    if (timeoutId) clearTimeout(timeoutId);
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+      timeoutId = undefined;
+    }
   });
+
+  const dispose = () => {
+    if (disposed) return;
+    disposed = true;
+
+    if (timeoutId) {
+      clearTimeout(timeoutId);
+      timeoutId = undefined;
+    }
+
+    if (contextAbort) {
+      contextAbort.removeEventListener("abort", onContextAbort);
+    }
+  };
 
   return {
     signal: controller.signal,
     getEndedBy: () => endedBy,
+    dispose,
   };
 }
 

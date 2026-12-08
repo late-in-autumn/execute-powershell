@@ -3,50 +3,51 @@ import os from "node:os";
 import path from "node:path";
 import { extractPowerShellCommandDirectories } from "../src/tools/workdir.js";
 
-describe("extractPowerShellCommandDirectories", () => {
-  const cwd = "/home/user/project";
+// Absolute fixtures on every platform; expectations come from node:path.
+const cwd = process.platform === "win32" ? "C:\\home\\user\\project" : "/home/user/project";
+const externalDir = process.platform === "win32" ? "C:\\var\\log" : "/var/log";
+const externalFile = path.join(externalDir, "system.log");
+const externalDirName = path.dirname(externalFile);
 
-  it("extracts external directory from -Path argument", () => {
+describe("extractPowerShellCommandDirectories", () => {
+  it("extracts the external directory from a -Path argument", () => {
     const dirs = extractPowerShellCommandDirectories(
-      "Get-Content -Path '/var/log/system.log'",
+      `Get-Content -Path '${externalFile}'`,
       cwd
     );
 
-    expect(dirs).toContain("/var/log");
+    expect(dirs).toContain(externalDirName);
   });
 
   it("extracts relative path arguments against cwd", () => {
-    const dirs = extractPowerShellCommandDirectories(
-      "Get-Content ./logs/app.log",
-      cwd
-    );
+    const dirs = extractPowerShellCommandDirectories("Get-Content ./logs/app.log", cwd);
 
-    expect(dirs).toContain("/home/user/project/logs");
+    expect(dirs).toContain(path.dirname(path.resolve(cwd, "./logs/app.log")));
   });
 
   it("extracts inline path parameters", () => {
     const dirs = extractPowerShellCommandDirectories(
-      "Get-Content -Path:/etc/hosts",
+      `Get-Content -Path:${externalFile}`,
       cwd
     );
 
-    expect(dirs).toContain("/etc");
+    expect(dirs).toContain(externalDirName);
   });
 
   it("extracts path arguments across pipeline segments", () => {
+    const first = path.join(externalDir, "a.txt");
+    const second = path.join(externalDir, "b.txt");
+
     const dirs = extractPowerShellCommandDirectories(
-      "Get-Content /var/log/a.txt | Set-Content /var/log/b.txt",
+      `Get-Content ${first} | Set-Content ${second}`,
       cwd
     );
 
-    expect(dirs).toContain("/var/log");
+    expect(dirs).toContain(externalDirName);
   });
 
   it("ignores non path-aware commands", () => {
-    const dirs = extractPowerShellCommandDirectories(
-      "Get-Process -Name chrome",
-      cwd
-    );
+    const dirs = extractPowerShellCommandDirectories("Get-Process -Name chrome", cwd);
 
     expect(dirs).toEqual([]);
   });
@@ -60,7 +61,7 @@ describe("extractPowerShellCommandDirectories", () => {
     expect(dirs).toEqual([]);
   });
 
-  it("resolves ~/ paths against home directory", () => {
+  it("resolves ~/ paths against the home directory", () => {
     const dirs = extractPowerShellCommandDirectories(
       "Get-Content ~/Documents/report.txt",
       cwd
@@ -69,7 +70,7 @@ describe("extractPowerShellCommandDirectories", () => {
     expect(dirs).toContain(path.join(os.homedir(), "Documents"));
   });
 
-  it("resolves $HOME paths against home directory", () => {
+  it("resolves $HOME paths against the home directory", () => {
     const dirs = extractPowerShellCommandDirectories(
       "Get-Content $HOME/Documents/report.txt",
       cwd

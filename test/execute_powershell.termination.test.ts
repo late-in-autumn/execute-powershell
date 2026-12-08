@@ -1,8 +1,7 @@
 import { describe, it, expect, mock, beforeEach, afterEach, spyOn } from "bun:test";
 import { terminateProcessTree } from "../src/tools/process.js";
-import { execute_powershell } from "../src/tools/execute_powershell.js";
+import { createTestTool, mockBunSpawn, setupSpawnMock, TEST_DIR } from "./helpers/v2.js";
 
-// Helper function to create a readable stream from string
 function createStreamFromString(text: string): ReadableStream<Uint8Array> {
   const encoder = new TextEncoder();
   return new ReadableStream({
@@ -10,57 +9,6 @@ function createStreamFromString(text: string): ReadableStream<Uint8Array> {
       controller.enqueue(encoder.encode(text));
       controller.close();
     },
-  });
-}
-
-// Helper function to create a mock context
-function createMockContext(abortSignal?: AbortSignal) {
-  const abortController = abortSignal ? undefined : new AbortController();
-  const askFn = mock(async () => {});
-
-  return {
-    sessionID: "test-session",
-    messageID: "test-message",
-    agent: "test-agent",
-    directory: "/project/root",
-    worktree: "/project",
-    abort: abortSignal ?? abortController!.signal,
-    metadata: () => {},
-    ask: askFn,
-  };
-}
-
-// Helper function to setup Bun.spawn mock with delayed output (for timeout testing)
-function setupDelayedSpawnMock(expectedOutput: string, delayMs: number, exitCode: number = 0, pid: number = 12345) {
-  return mock(() => {
-    return {
-      stdout: new ReadableStream<Uint8Array>({
-        start(controller) {
-          setTimeout(() => {
-            const encoder = new TextEncoder();
-            controller.enqueue(encoder.encode(expectedOutput));
-            controller.close();
-          }, delayMs);
-        },
-      }),
-      stderr: createStreamFromString(""),
-      stdin: { write: () => {} },
-      exited: new Promise((resolve) => setTimeout(() => resolve(exitCode), delayMs)),
-      pid: pid,
-    } as unknown as ReturnType<typeof Bun.spawn>;
-  });
-}
-
-// Helper function to setup Bun.spawn mock with abort signal
-function setupSpawnMockWithAbort(expectedOutput: string, exitCode: number = 0, pid: number = 12345) {
-  return mock(() => {
-    return {
-      stdout: createStreamFromString(expectedOutput),
-      stderr: createStreamFromString(""),
-      stdin: { write: () => {} },
-      exited: Promise.resolve(exitCode),
-      pid: pid,
-    } as unknown as ReturnType<typeof Bun.spawn>;
   });
 }
 
@@ -310,134 +258,138 @@ describe("terminateProcessTree", () => {
       expect(spawnMock).toHaveBeenCalledTimes(0);
     });
   });
+});
 
-  describe("execute_powershell integration", () => {
-    let originalBunSpawn: typeof Bun.spawn;
-    let terminateSpy: ReturnType<typeof spyOn>;
+describe("execute_powershell termination integration", () => {
+  let restoreSpawn: (() => void) | undefined;
+  let terminateSpy: ReturnType<typeof spyOn>;
 
-    beforeEach(async () => {
-      originalBunSpawn = Bun.spawn;
-      terminateSpy = spyOn(await import("../src/tools/process.js"), "terminateProcessTree");
+  beforeEach(async () => {
+    terminateSpy = spyOn(await import("../src/tools/process.js"), "terminateProcessTree");
+  });
+
+  afterEach(() => {
+    restoreSpawn?.();
+    restoreSpawn = undefined;
+    terminateSpy.mockRestore();
+  });
+
+  it("calls terminateProcessTree on timeout", async () => {
+    // Mock spawn to return a process that takes longer than the timeout
+    restoreSpawn = mockBunSpawn(
+      setupSpawnMock({ stdout: "This will timeout", delayMs: 500, pid: 12345 })
+    );
+
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
+
+    await tool.execute(
+      {
+        command: "Start-Sleep -Seconds 10",
+        description: "Long running command",
+        timeout_ms: 50,
+      },
+      context
+    );
+
+    // Wait a bit for the finally block to execute
+    await new Promise((resolve) => setTimeout(resolve, 100));
+
+    expect(terminateSpy).toHaveBeenCalledTimes(1);
+    expect(terminateSpy.mock.calls[0][0]).toBe(12345);
+  });
+
+  it("calls terminateProcessTree on abort", async () => {
+    const abortController = new AbortController();
+    abortController.abort();
+
+    restoreSpawn = mockBunSpawn({ stdout: "output", pid: 99999 });
+
+    const { tool, context } = createTestTool({
+      directory: TEST_DIR,
+      signal: abortController.signal,
     });
 
-    afterEach(() => {
-      (Bun as unknown as { spawn: typeof originalBunSpawn }).spawn = originalBunSpawn;
-      terminateSpy.mockRestore();
-    });
+    await tool.execute(
+      { command: "Write-Host 'test'", description: "Test command" },
+      context
+    );
 
-    it("calls terminateProcessTree on timeout", async () => {
-      // Use a very short timeout so the process doesn't complete in time
-      const timeoutMs = 50;
+    await new Promise((resolve) => setTimeout(resolve, 50));
 
-      // Mock spawn to return a process that takes longer than the timeout
-      (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupDelayedSpawnMock(
-        "This will timeout",
-        500, // delay longer than timeout
-        0,
-        12345
-      );
+    expect(terminateSpy).toHaveBeenCalledTimes(1);
+    expect(terminateSpy.mock.calls[0][0]).toBe(99999);
+  });
 
-      const context = createMockContext();
+  it("does not call terminateProcessTree on normal exit", async () => {
+    restoreSpawn = mockBunSpawn({ stdout: "Normal output", pid: 55555 });
 
-      await execute_powershell.execute(
-        {
-          command: "Start-Sleep -Seconds 10",
-          description: "Long running command",
-          timeout_ms: timeoutMs,
-        },
-        context as any
-      );
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-      // Wait a bit for the finally block to execute
-      await new Promise((resolve) => setTimeout(resolve, 100));
+    await tool.execute(
+      { command: "Write-Host 'Hello'", description: "Simple command" },
+      context
+    );
 
-      // Verify terminateProcessTree was called with the PID
-      expect(terminateSpy).toHaveBeenCalledTimes(1);
-      expect(terminateSpy.mock.calls[0][0]).toBe(12345);
-    });
+    expect(terminateSpy).toHaveBeenCalledTimes(0);
+  });
 
-    it("calls terminateProcessTree on abort", async () => {
-      // Create an already-aborted signal
-      const abortController = new AbortController();
-      abortController.abort();
+  it("disposes the termination signal once execution settles", async () => {
+    const processModule = await import("../src/tools/process.js");
+    const original = processModule.createTerminationSignal;
+    let disposeCalls = 0;
 
-      // Mock spawn to return a process
-      (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupSpawnMockWithAbort(
-        "output",
-        0,
-        99999
-      );
+    const createSpy = spyOn(processModule, "createTerminationSignal").mockImplementation(
+      (contextAbort: AbortSignal | undefined, timeoutMs: number) => {
+        const signal = original(contextAbort, timeoutMs);
+        return {
+          ...signal,
+          dispose: () => {
+            disposeCalls++;
+            signal.dispose();
+          },
+        };
+      }
+    );
 
-      const context = createMockContext(abortController.signal);
+    try {
+      restoreSpawn = mockBunSpawn({ stdout: "ok" });
+      const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-      await execute_powershell.execute(
-        {
-          command: "Write-Host 'test'",
-          description: "Test command",
-        },
-        context as any
-      );
-
-      // Wait a bit for the finally block to execute
-      await new Promise((resolve) => setTimeout(resolve, 50));
-
-      // Verify terminateProcessTree was called with the PID
-      expect(terminateSpy).toHaveBeenCalledTimes(1);
-      expect(terminateSpy.mock.calls[0][0]).toBe(99999);
-    });
-
-    it("does not call terminateProcessTree on normal exit", async () => {
-      // Mock spawn to return a process that completes immediately
-      (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupSpawnMockWithAbort(
-        "Normal output",
-        0,
-        55555
-      );
-
-      const context = createMockContext();
-
-      await execute_powershell.execute(
+      await tool.execute(
         {
           command: "Write-Host 'Hello'",
           description: "Simple command",
+          timeout_ms: 50,
         },
-        context as any
+        context
       );
 
-      // Verify terminateProcessTree was NOT called for normal exit
-      expect(terminateSpy).toHaveBeenCalledTimes(0);
-    });
+      // Without dispose, a normal exit leaves a pending timer for timeout_ms.
+      expect(disposeCalls).toBe(1);
+    } finally {
+      createSpy.mockRestore();
+    }
+  });
 
-    it("calls terminateProcessTree with correct PID on timeout", async () => {
-      // Use a very short timeout
-      const timeoutMs = 50;
-      const testPid = 77777;
+  it("calls terminateProcessTree with the correct PID on timeout", async () => {
+    restoreSpawn = mockBunSpawn(
+      setupSpawnMock({ stdout: "partial output", delayMs: 500, pid: 77777 })
+    );
 
-      // Mock spawn to return a process that times out
-      (Bun as unknown as { spawn: ReturnType<typeof mock> }).spawn = setupDelayedSpawnMock(
-        "partial output",
-        500, // delay longer than timeout
-        0,
-        testPid
-      );
+    const { tool, context } = createTestTool({ directory: TEST_DIR });
 
-      const context = createMockContext();
+    await tool.execute(
+      {
+        command: "Start-Sleep -Seconds 10",
+        description: "Long running command",
+        timeout_ms: 50,
+      },
+      context
+    );
 
-      await execute_powershell.execute(
-        {
-          command: "Start-Sleep -Seconds 10",
-          description: "Long running command",
-          timeout_ms: timeoutMs,
-        },
-        context as any
-      );
+    await new Promise((resolve) => setTimeout(resolve, 100));
 
-      // Wait for timeout to trigger and finally block to execute
-      await new Promise((resolve) => setTimeout(resolve, 100));
-
-      // Verify terminateProcessTree was called with the correct PID
-      expect(terminateSpy).toHaveBeenCalledTimes(1);
-      expect(terminateSpy.mock.calls[0][0]).toBe(testPid);
-    });
+    expect(terminateSpy).toHaveBeenCalledTimes(1);
+    expect(terminateSpy.mock.calls[0][0]).toBe(77777);
   });
 });

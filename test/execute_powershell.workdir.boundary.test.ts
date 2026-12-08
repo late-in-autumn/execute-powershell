@@ -1,7 +1,7 @@
 import { describe, it, expect } from "bun:test";
 import path from "path";
-import { isWithinBoundary, buildAllowedRoots } from "../src/tools/workdir";
-import type { ToolContext } from "@opencode-ai/plugin/tool";
+import { isWithinBoundary, buildAllowedRoots, isFilesystemRoot, resolveWorkdir } from "../src/tools/workdir";
+import { TEST_DIR, TEST_PROJECT_DIR, TEST_WORKTREE_DIR } from "./helpers/v2.js";
 
 describe("isWithinBoundary", () => {
   describe("single root boundary", () => {
@@ -139,114 +139,95 @@ describe("isWithinBoundary", () => {
   });
 });
 
+describe("isFilesystemRoot", () => {
+  const filesystemRoot = path.parse(process.cwd()).root;
+
+  it("detects the filesystem root", () => {
+    expect(isFilesystemRoot(filesystemRoot)).toBe(true);
+  });
+
+  it("is false for an ordinary directory", () => {
+    expect(isFilesystemRoot(TEST_DIR)).toBe(false);
+  });
+
+  it("is false for a directory with a trailing separator", () => {
+    expect(isFilesystemRoot(TEST_DIR + path.sep)).toBe(false);
+  });
+});
+
 describe("buildAllowedRoots", () => {
-  it("includes context.directory always", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/",
-    } as ToolContext;
+  it("always includes the session directory", () => {
+    const roots = buildAllowedRoots(TEST_DIR);
 
-    const roots = buildAllowedRoots(context);
-    expect(roots).toContain("/home/user/project");
-    expect(roots).toHaveLength(1);
+    expect(roots).toEqual([path.normalize(TEST_DIR)]);
   });
 
-  it("includes worktree when it is not root", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/home/user/project/.worktrees/task-012",
-    } as ToolContext;
+  it("includes the session worktree root", () => {
+    const roots = buildAllowedRoots(TEST_DIR, TEST_WORKTREE_DIR);
 
-    const roots = buildAllowedRoots(context);
-    expect(roots).toContain("/home/user/project");
-    expect(roots).toContain("/home/user/project/.worktrees/task-012");
-    expect(roots).toHaveLength(2);
-  });
-
-  it("excludes worktree when it is root (\/)", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/",
-    } as ToolContext;
-
-    const roots = buildAllowedRoots(context);
-    expect(roots).toContain("/home/user/project");
-    expect(roots).not.toContain("/");
-    expect(roots).toHaveLength(1);
-  });
-
-  it("excludes worktree when it is undefined", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: undefined,
-    } as ToolContext;
-
-    const roots = buildAllowedRoots(context);
-    expect(roots).toContain("/home/user/project");
-    expect(roots).toHaveLength(1);
-  });
-
-  it("handles absolute paths with different formats", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/home/user/worktrees/feature",
-    } as ToolContext;
-
-    const roots = buildAllowedRoots(context);
     expect(roots).toEqual([
-      "/home/user/project",
-      "/home/user/worktrees/feature",
+      path.normalize(TEST_DIR),
+      path.normalize(TEST_WORKTREE_DIR),
     ]);
+  });
+
+  it("deduplicates roots that normalize to the same path", () => {
+    const roots = buildAllowedRoots(TEST_DIR, TEST_DIR);
+
+    expect(roots).toEqual([path.normalize(TEST_DIR)]);
+  });
+
+  it("ignores empty and undefined entries", () => {
+    expect(buildAllowedRoots(TEST_DIR, "")).toEqual([path.normalize(TEST_DIR)]);
+    expect(buildAllowedRoots(TEST_DIR, undefined)).toEqual([
+      path.normalize(TEST_DIR),
+    ]);
+  });
+
+  it("never treats a filesystem or drive root as internal", () => {
+    const filesystemRoot = path.parse(process.cwd()).root;
+
+    expect(buildAllowedRoots(filesystemRoot)).toEqual([]);
+    expect(buildAllowedRoots(filesystemRoot, filesystemRoot)).toEqual([]);
+    expect(buildAllowedRoots(TEST_DIR, filesystemRoot)).toEqual([
+      path.normalize(TEST_DIR),
+    ]);
+  });
+
+  it("returns an empty list when nothing usable is provided", () => {
+    expect(buildAllowedRoots("")).toEqual([]);
+    expect(buildAllowedRoots("", undefined)).toEqual([]);
+  });
+
+  it("normalizes roots", () => {
+    const messy = path.join(TEST_DIR, "src", "..");
+
+    expect(buildAllowedRoots(messy)).toEqual([path.normalize(TEST_DIR)]);
   });
 });
 
 describe("integration: resolveWorkdir + isWithinBoundary + buildAllowedRoots", () => {
-  it("validates resolved path against boundary", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/home/user/project/.worktrees/task-012",
-    } as ToolContext;
+  const roots = buildAllowedRoots(TEST_DIR, TEST_WORKTREE_DIR);
 
-    const allowedRoots = buildAllowedRoots(context);
+  it("validates a resolved path against the boundary", () => {
+    const insideSession = resolveWorkdir(TEST_DIR, "./src/components");
+    expect(isWithinBoundary(insideSession, roots)).toBe(true);
 
-    // Path inside context.directory
-    const dirPath = path.resolve(context.directory, "./src/components");
-    expect(isWithinBoundary(dirPath, allowedRoots)).toBe(true);
-
-    // Path inside worktree
-    const worktreePath = path.resolve(context.worktree!, "./build");
-    expect(isWithinBoundary(worktreePath, allowedRoots)).toBe(true);
-
-    // Path outside both
-    const outsidePath = "/var/log";
-    expect(isWithinBoundary(outsidePath, allowedRoots)).toBe(false);
+    const insideWorktree = resolveWorkdir(TEST_WORKTREE_DIR, "./build");
+    expect(isWithinBoundary(insideWorktree, roots)).toBe(true);
   });
 
-  it("rejects paths traversing outside boundary", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/",
-    } as ToolContext;
+  it("rejects paths traversing outside the boundary", () => {
+    const outside = resolveWorkdir(TEST_DIR, "../../var/log");
+    expect(isWithinBoundary(outside, roots)).toBe(false);
+  });
 
-    const allowedRoots = buildAllowedRoots(context);
-
-    // Path that resolves to outside via parent traversal
-    const outsidePath = path.resolve(context.directory, "../other-project");
-    expect(isWithinBoundary(outsidePath, allowedRoots)).toBe(false);
+  it("rejects a sibling project directory that is not a root", () => {
+    expect(isWithinBoundary(TEST_PROJECT_DIR, roots)).toBe(false);
   });
 
   it("accepts exact boundary roots", () => {
-    const context: ToolContext = {
-      directory: "/home/user/project",
-      worktree: "/home/user/project/.worktrees/task-012",
-    } as ToolContext;
-
-    const allowedRoots = buildAllowedRoots(context);
-
-    // Exact context.directory
-    expect(isWithinBoundary(context.directory, allowedRoots)).toBe(true);
-
-    // Exact worktree
-    expect(isWithinBoundary(context.worktree!, allowedRoots)).toBe(true);
+    expect(isWithinBoundary(TEST_DIR, roots)).toBe(true);
+    expect(isWithinBoundary(TEST_WORKTREE_DIR, roots)).toBe(true);
   });
 });
