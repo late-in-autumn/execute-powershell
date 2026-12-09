@@ -13,6 +13,10 @@ import path from "node:path";
  *   the script and the process exits non-zero.
  * - Console input/output and `$OutputEncoding` are pinned to UTF-8 (no BOM) so
  *   internationalized text survives the round trip through pipes intact.
+ * - UTF-8 hints are exported for native child processes (python, git, ...),
+ *   which choose their output encoding from the environment rather than from
+ *   `[Console]::OutputEncoding`: `PYTHONUTF8`, `PYTHONIOENCODING`, `LANG`, and
+ *   `LC_ALL` (the latter only on non-Windows) are forced per invocation.
  * - `$PSStyle.OutputRendering = 'PlainText'` strips ANSI sequences from
  *   rendered output.
  *
@@ -24,6 +28,10 @@ export const POWERSHELL_PROLOGUE = [
   "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)",
   "$OutputEncoding = [Console]::OutputEncoding",
+  "$env:PYTHONUTF8 = '1'",
+  "$env:PYTHONIOENCODING = 'utf-8'",
+  "$env:LANG = 'C.UTF-8'",
+  "if (-not $IsWindows) { $env:LC_ALL = 'C.UTF-8' }",
   "$PSStyle.OutputRendering = 'PlainText'",
 ].join("\n");
 

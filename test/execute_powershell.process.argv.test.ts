@@ -143,7 +143,17 @@ describe("POWERSHELL_PROLOGUE", () => {
     expect(POWERSHELL_PROLOGUE).toContain(
       "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)"
     );
+    expect(POWERSHELL_PROLOGUE).toContain(
+      "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)"
+    );
     expect(POWERSHELL_PROLOGUE).toContain("$OutputEncoding = [Console]::OutputEncoding");
+  });
+
+  it("forces UTF-8 env hints for native child processes on every invocation", () => {
+    expect(POWERSHELL_PROLOGUE).toContain("$env:PYTHONUTF8 = '1'");
+    expect(POWERSHELL_PROLOGUE).toContain("$env:PYTHONIOENCODING = 'utf-8'");
+    expect(POWERSHELL_PROLOGUE).toContain("$env:LANG = 'C.UTF-8'");
+    expect(POWERSHELL_PROLOGUE).toContain("$env:LC_ALL = 'C.UTF-8'");
   });
 
   it("renders output as plain text", () => {
