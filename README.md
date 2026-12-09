@@ -190,6 +190,19 @@ bun run package:check
 - **Type Definitions**: `./dist/index.d.ts`
 - **Export**: `ExecutePowerShellPlugin` - Main plugin function
 
+## AI Assistance
+
+This fork was developed with AI assistance. The work was carried out in **OpenCode 2** with this plugin (`execute_powershell`) as the shell harness, using two models:
+
+| Model | Contribution |
+| --- | --- |
+| **Mistral 4 Large** | Business logic and guard rails: the PowerShell execution path, the in-process AST pre-check and its fail-closed rules, the workdir boundary checks, persistent sessions, and the accompanying tests. |
+| **MiniMax M4** | OpenCode API uptake and tooling: the OpenCode V2 plugin/tool integration, permission hooks and approvals, and the developer tooling around the repository (test harness, coverage and packaging checks, the semver bump target). |
+
+The original idea of this fork came from a discussion with **Gemini 4 Neon**; the models above then carried out the implementation work.
+
+Copyright and licensing are unchanged — see `LICENSE`.
+
 ## License
 
 MIT
