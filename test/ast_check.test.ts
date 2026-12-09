@@ -227,7 +227,13 @@ describeWin("in-process AST pre-check with real pwsh (end-to-end via the tool)",
   }, 120000);
 
   it("blocks tilde/drive-relative targets of destructive aliases", async () => {
-    for (const cmd of ["rm -rf ~", "Remove-Item ~", "ri C:evil.txt"]) {
+    // NOTE: use tilde-prefixed but nonexistent targets only — a validator
+    // regression must never be able to touch a real home directory.
+    for (const cmd of [
+      "rm -rf ~/ep-test-nonexistent-dir",
+      "Remove-Item ~/ep-test-nonexistent.txt",
+      "ri C:ep-evil-nonexistent.txt",
+    ]) {
       const result = await run(cmd);
       expect(result.content).toContain("blocked by the AST pre-check");
       expect(result.metadata.exitCode).toBe(-1);
