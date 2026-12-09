@@ -15,7 +15,7 @@ Add the plugin to your OpenCode configuration. OpenCode expects the `plugins` ke
 ```json
 {
   "plugins": [
-    "@late-in-autumn/execute-powershell@1.1.1"
+    "@late-in-autumn/execute-powershell@1.1.2"
   ]
 }
 ```
@@ -32,7 +32,7 @@ The override exists for setups where `pwsh` is not on `PATH`, e.g. the Windows S
 
 ```json
 {
-  "plugins": ["@late-in-autumn/execute-powershell@1.1.1"],
+  "plugins": ["@late-in-autumn/execute-powershell@1.1.2"],
   "options": {
     "execute-powershell": {
       "powershellPath": "C:\\Users\\you\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe"
@@ -151,7 +151,7 @@ Metadata fields:
 
 ```json
 {
-  "plugins": ["@late-in-autumn/execute-powershell@1.1.1"],
+  "plugins": ["@late-in-autumn/execute-powershell@1.1.2"],
   "options": {
     "execute-powershell": {
       "powershellPath": "C:\\path\\to\\pwsh.exe",
