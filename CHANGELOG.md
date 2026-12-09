@@ -4,6 +4,8 @@ All notable changes to this fork of `@ordis_co_th/execute-powershell` (original 
 
 ## [Unreleased]
 
+## [1.2.0]
+
 ### Added
 - **CLIXML fallback decoder.** The plugin spawns its own `pwsh` with `-OutputFormat Text`, so its own output is plain text. A per-stream, incremental decoder decodes CLIXML documents emitted by *other* processes on the same pipes (e.g. child `pwsh` processes your commands spawn, when they emit CLIXML) back to plain text: `Write-Host` renders its message, warnings/errors render exception message + position, and all harness metadata (`<User>`, `<Computer>`, PID, timestamps) is dropped. Documents are processed per stream (never after stdout/stderr merge) so interleaving cannot corrupt them; malformed/unterminated documents are dropped wholesale with a note rather than leaking raw XML; record order matches the wire (XMLParser `preserveOrder`); repeated records render correctly (`<Ref>`/`<TNRef>` are resolved, first-definition-wins because the serializer reuses RefIds for an object, its `TN` descriptor and any `TNRef`). Decoder tests include **committed fixtures captured from real `pwsh 7.7.0` pipe output** (`test/fixtures/*.bin`, machine-identifying values scrubbed) covering the default-override and explicit `-OutputFormat XML` paths, progress records, and a repeated-error document exercising `<Ref>`/`<TNRef>` resolution.
 
