@@ -41,6 +41,9 @@ function envFlagEnabled(value: unknown): boolean {
  * - `astValidation`: set to false to disable the AST pre-check (default true).
  * - `rememberExternalApprovals`: set to false to prompt for every
  *   out-of-boundary path.
+ * - `disableBuiltinShell`: set to true to remove the built-in `shell` tool
+ *   (via `editor.remove("shell")` in the tool transform), so all command
+ *   execution goes through `execute_powershell` with its AST pre-check.
  *
  * `Plugin.define` is an identity function, so the definition is written inline
  * and `@opencode/plugin` is imported as a type only: this entrypoint has no
@@ -77,7 +80,13 @@ const definition: Plugin.Plugin = {
       });
     }
 
+    const disableBuiltinShell = ctx.options?.disableBuiltinShell === true;
+
     await ctx.tool.transform((editor) => {
+      // Remove the built-in shell tool by its effective tool name so every
+      // command runs through execute_powershell (with the AST pre-check).
+      // Removing a missing name is a no-op, so this is safe across versions.
+      if (disableBuiltinShell) editor.remove("shell");
       editor.add(
         createExecutePowerShellTool(ctx, {
           approvals,

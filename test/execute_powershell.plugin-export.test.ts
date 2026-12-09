@@ -16,8 +16,42 @@ describe("plugin export", () => {
     expect(typeof defaultExport.setup).toBe("function");
   });
 
+  function fakeCtx(options: Record<string, unknown>, added: any[], removed: string[]) {
+    return {
+      options,
+      storage: {
+        get: async () => undefined,
+        set: async () => {},
+        remove: async () => {},
+        scan: async () => ({ entries: [] }),
+      },
+      event: {
+        subscribe: () => ({
+          async *[Symbol.asyncIterator]() {},
+        }),
+      },
+      permission: {
+        hook: async () => ({ dispose: async () => {} }),
+      },
+      tool: {
+        transform: async (callback: (editor: any) => void) => {
+          callback({
+            add: (tool: unknown) => {
+              added.push(tool);
+            },
+            remove: (id: string) => {
+              removed.push(id);
+            },
+          });
+          return { dispose: async () => {} };
+        },
+      },
+    };
+  }
+
   it("setup registers execute_powershell through ctx.tool.transform", async () => {
     const added: any[] = [];
+    const removed: string[] = [];
     const registeredHooks: string[] = [];
     const ctx = {
       options: {},
@@ -44,6 +78,9 @@ describe("plugin export", () => {
             add: (tool: unknown) => {
               added.push(tool);
             },
+            remove: (id: string) => {
+              removed.push(id);
+            },
           });
           return { dispose: async () => {} };
         },
@@ -57,10 +94,26 @@ describe("plugin export", () => {
       "execute_powershell",
       "powershell_external_approvals",
     ]);
+    // the built-in shell tool is left alone by default
+    expect(removed).toEqual([]);
 
     const executePowerShell = added[0];
     expect(executePowerShell.description).toBe(EXECUTE_POWERSHELL_DESCRIPTION);
     expect(typeof executePowerShell.execute).toBe("function");
+  });
+
+  it("setup removes the built-in shell tool when disableBuiltinShell is true", async () => {
+    const added: any[] = [];
+    const removed: string[] = [];
+    const ctx = fakeCtx({ disableBuiltinShell: true }, added, removed);
+
+    await defaultExport.setup(ctx as any);
+
+    expect(removed).toEqual(["shell"]);
+    expect(added.map((tool) => tool.name)).toEqual([
+      "execute_powershell",
+      "powershell_external_approvals",
+    ]);
   });
 
   it("importing src/index.ts performs no side-effect execution", async () => {

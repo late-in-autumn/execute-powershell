@@ -10,7 +10,7 @@ Add the plugin to your OpenCode configuration. OpenCode expects the `plugin` key
 
 ```json
 {
-  "plugin": [
+  "plugins": [
     "@ordis_co_th/execute-powershell@1.0.5"
   ]
 }
@@ -28,7 +28,7 @@ The override exists for setups where `pwsh` is not on `PATH`, e.g. the Windows S
 
 ```json
 {
-  "plugin": ["@ordis_co_th/execute-powershell@1.0.5"],
+  "plugins": ["@ordis_co_th/execute-powershell@1.0.5"],
   "options": {
     "execute-powershell": {
       "powershellPath": "C:\\Users\\you\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe"
@@ -147,19 +147,22 @@ Metadata fields:
 
 ```json
 {
-  "plugin": ["@ordis_co_th/execute-powershell@1.0.5"],
+  "plugins": ["@ordis_co_th/execute-powershell@1.0.5"],
   "options": {
     "execute-powershell": {
       "powershellPath": "C:\\path\\to\\pwsh.exe",
       "persistentSessions": false,
       "astValidation": true,
-      "rememberExternalApprovals": true
+      "rememberExternalApprovals": true,
+      "disableBuiltinShell": false
     }
   }
 }
 ```
 
 Environment variables: `EXECUTE_POWERSHELL_EXE` (binary override), `EXECUTE_POWERSHELL_PERSISTENT_SESSIONS=1` (enable persistent sessions).
+
+Set `"disableBuiltinShell": true` to remove OpenCode's built-in `shell` tool (via `editor.remove("shell")` in the plugin's tool transform), so all command execution goes through `execute_powershell` with its AST pre-check. (Without a plugin, you can also disable that built-in tool by config with `"plugins": ["-opencode.tool.shell"]`, or block its use with a permission rule `{"action": "shell", "resource": "*", "effect": "deny"}`.)
 
 ## Development
 
