@@ -1,10 +1,12 @@
 import { randomUUID } from "node:crypto";
 import {
   buildPowerShellCommand,
+  buildPowerShellPrologue,
   POWERSHELL_PROLOGUE,
   terminateProcessTree,
   type TerminationSignal,
 } from "./process.js";
+import { ClixmlDecoder } from "./clixml.js";
 import {
   AST_BLOCK_EXIT_CODE,
   AST_BLOCKED_TAG,
@@ -34,10 +36,20 @@ import {
  *   stdout: <sentinel>OUT_END__:<term>:<exitCode>
  *   stderr: <sentinel>ERR_END__:<term>:<exitCode>
  *
- * The sentinel prefix is a random per-session value; the per-command terminator
- * `<term>` is random per call and travels only on stdin, so user code — which
- * can read the sentinel variable — still cannot forge a frame boundary. The
- * reader consumes both streams until both sentinels arrive (or the process
+ * Known limitation (accepted, documented honestly): the host dot-sources user
+ * code into the same session scope, and the per-command terminator and the
+ * sentinel live in variables that user code can read (`$__epSent`, `$__epTerm`).
+ * A deliberately chosen command can therefore print sentinel lines and poison
+ * the frame boundary or leak into the next frame. The plugin defends against
+ * accidental damage by scripts (LLM mistakes), not against a deliberately
+ * hostile author. Dot-sourcing is what makes persistent
+ * variables/functions/location work at all, so there is no cheap in-scope fix;
+ * the frame sentinel is not a security boundary. The boundary for *path safety*
+ * is the AST pre-check (run before execution and
+ * re-run per command), and out-of-boundary prompts happen before the command
+ * is ever framed. Prefer one-shot mode for command text you distrust.
+ *
+ * The reader consumes both streams until both sentinels arrive (or the process
  * dies), trims the sentinels, and returns the combined output in arrival order
  * plus the captured exit code.
  *
@@ -89,7 +101,9 @@ const BUF_KEEP_CHARS = 4096;
  * NOTE: TS template literal — `${...}` sequences below are intentional
  * interpolations; the embedded scripts must not contain backticks or stray `${`.
  */
-export const SESSION_HOST_SCRIPT = `${POWERSHELL_PROLOGUE}
+export function composeSessionHostScript(): string {
+  const prologue = buildPowerShellPrologue();
+  return `${prologue}
 $in = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false))
 ${AST_VALIDATOR_PS}
 # Capture all configuration ONCE, before any user code can run, into Constant
@@ -146,18 +160,47 @@ while ($true) {
     [Console]::Error.WriteLine($__epSent + 'ERR_END__:' + $term + ':' + ${AST_BLOCK_EXIT_CODE})
     continue
   }
+  # Reset fail-fast state per frame: a user command may have flipped
+  # $ErrorActionPreference / $PSNativeCommandUseErrorActionPreference /
+  # $ProgressPreference, and a stale native exit code must not leak in.
+  $ErrorActionPreference = 'Stop'
+  $PSNativeCommandUseErrorActionPreference = $true
   $global:LASTEXITCODE = 0
   # Dot-source (keeps session state persistent across commands) the scriptblock
   # compiled from the validated AST; Create fallback only when validation is off.
+  $__epTarget = if ($null -ne $cmdSb) { $cmdSb } else { [scriptblock]::Create($text) }
+  $__epCode = 0
+  $__epOk = $true
   try {
-    if ($null -ne $cmdSb) { . $cmdSb } else { . ([scriptblock]::Create($text)) }
-  } catch { $failed = $true; [Console]::Error.WriteLine('CAUGHT: ' + $_.ToString()) }
-  $c = $LASTEXITCODE
-  if ($failed -and $c -eq 0) { $c = 1 }
-  [Console]::Out.WriteLine($__epSent + 'OUT_END__:' + $term + ':' + $c)
-  [Console]::Error.WriteLine($__epSent + 'ERR_END__:' + $term + ':' + $c)
+    . $__epTarget
+    $__epOk = $?
+  } catch {
+    $__epEx = $_.Exception
+    if ($__epEx -isnot [System.Management.Automation.NativeCommandExitException] -and $null -ne $__epEx.InnerException -and $__epEx.InnerException -is [System.Management.Automation.NativeCommandExitException]) {
+      $__epEx = $__epEx.InnerException
+    }
+    $__epMsg = [string]$__epEx.Message
+    if ($null -ne $_.ErrorDetails -and -not [string]::IsNullOrEmpty($_.ErrorDetails.Message) -and $_.ErrorDetails.Message -ne $__epMsg) {
+      $__epMsg = $__epMsg + [Environment]::NewLine + $_.ErrorDetails.Message
+    }
+    [Console]::Error.WriteLine($__epMsg)
+    $__epPos = $null
+    if ($null -ne $_.InvocationInfo) { $__epPos = $_.InvocationInfo.PositionMessage }
+    if (-not [string]::IsNullOrEmpty($__epPos)) { [Console]::Error.WriteLine($__epPos) }
+    if ($__epEx -is [System.Management.Automation.NativeCommandExitException]) { $__epCode = $__epEx.ExitCode } else { $__epCode = 1 }
+    $__epOk = $false
+  }
+  if (-not $__epOk -and $__epCode -eq 0) { $__epCode = 1 }
+  [Console]::Error.Flush()
+  [Console]::Out.Flush()
+  [Console]::Out.WriteLine($__epSent + 'OUT_END__:' + $term + ':' + $__epCode)
+  [Console]::Error.WriteLine($__epSent + 'ERR_END__:' + $term + ':' + $__epCode)
 }
 `;
+}
+
+/** The default host script (progress suppressed). Kept as a constant for compatibility. */
+export const SESSION_HOST_SCRIPT = composeSessionHostScript();
 
 /** Minimal shape of Bun's piped stdin sink. */
 interface StdinSink {
@@ -178,9 +221,12 @@ interface PoolEntry {
   decE: TextDecoder;
   bufO: string;
   bufE: string;
-  /** Absolute offset of bufO/bufE in the stream (chars trimmed from the front). */
+  /** Absolute offset of bufO/bufE in the *decoded* stream (chars trimmed from the front). */
   baseO: number;
   baseE: number;
+  /** Per-stream CLIXML decoders (created with the entry). */
+  xmlO: ClixmlDecoder;
+  xmlE: ClixmlDecoder;
   chain: Promise<unknown>;
   idleTimer?: ReturnType<typeof setTimeout>;
   dead: boolean;
@@ -196,6 +242,15 @@ export interface PowerShellSessionPoolOptions {
   maxSessions?: number;
   /** Idle reap timeout in ms. 0 disables reaping. */
   idleTimeoutMs?: number;
+  /**
+   * NOTE: progress reporting via CLIXML is not supported in persistent mode.
+   * The host's Pipes are CLIXML-serializing, so a record emitted by
+   * `[Console]::Out` never round-trips as parseable XML in-band (it arrives as
+   * a complete document only after the frame's sentinels flush, and records
+   * the host itself writes become documents too). Progress reporting is
+   * one-shot only: the one-shot wrapper exits right after the command and its
+   * CLIXML lands as one document with a natural terminator.
+   */
 }
 
 export interface SessionRunOptions {
@@ -243,6 +298,9 @@ export function createPowerShellSessionPool(
   const idleTimeoutMs = options.idleTimeoutMs ?? DEFAULT_IDLE_TIMEOUT_MS;
   const entries = new Map<string, PoolEntry>();
   const encoder = new TextEncoder();
+  const hostScript = composeSessionHostScript();
+  // Persistent sessions are always `-OutputFormat Text` (progress records cannot be framed per frame through pipes).
+  const perFramePrologue = POWERSHELL_PROLOGUE;
 
   const evict = async (entry: PoolEntry) => {
     // Delete by identity: a respawned entry under the same key must not be
@@ -288,7 +346,7 @@ export function createPowerShellSessionPool(
     const sentinel = `__EP_${randomUUID().replace(/-/g, "")}`;
     const exePath = options.getExePath();
     const proc = Bun.spawn({
-      cmd: buildPowerShellCommand(exePath, SESSION_HOST_SCRIPT, { extraArgs: ["-NoLogo"] }),
+      cmd: buildPowerShellCommand(exePath, hostScript, { extraArgs: ["-NoLogo"] }),
       stdin: "pipe",
       stdout: "pipe",
       stderr: "pipe",
@@ -316,6 +374,16 @@ export function createPowerShellSessionPool(
       readerE: proc.stderr.getReader() as ReadableStreamDefaultReader<Uint8Array>,
       decO: new TextDecoder("utf-8"),
       decE: new TextDecoder("utf-8"),
+      // Abort a child CLIXML document if the frame terminator arrives inside it:
+      // the child's document is truncated and the frame must still complete.
+      // Decode CLIXML before buffering so the frame terminator can abort a
+      // truncated child document (a child pwsh's user records arrive as CLIXML).
+      xmlO: new ClixmlDecoder({
+        abortPattern: new RegExp(`${escapeRegExp(sentinel)}(OUT_END__|HOST_EOF__|ERR_END__)`),
+      }),
+      xmlE: new ClixmlDecoder({
+        abortPattern: new RegExp(`${escapeRegExp(sentinel)}(OUT_END__|ERR_END__)`),
+      }),
       bufO: "",
       bufE: "",
       baseO: 0,
@@ -348,8 +416,8 @@ export function createPowerShellSessionPool(
    * stays bounded even for huge outputs.
    */
   const readFrame = async (entry: PoolEntry, term: string): Promise<FrameResult> => {
-    const outRe = new RegExp(`${escapeRegExp(entry.sentinel)}OUT_END__:${escapeRegExp(term)}:(\\d+)`);
-    const errRe = new RegExp(`${escapeRegExp(entry.sentinel)}ERR_END__:${escapeRegExp(term)}:(\\d+)`);
+    const outRe = new RegExp(`${escapeRegExp(entry.sentinel)}OUT_END__:${escapeRegExp(term)}:(-?\\d+)`);
+    const errRe = new RegExp(`${escapeRegExp(entry.sentinel)}ERR_END__:${escapeRegExp(term)}:(-?\\d+)`);
 
     interface Chunk {
       stream: 0 | 1;
@@ -363,29 +431,30 @@ export function createPowerShellSessionPool(
     let stored = 0;
     let capped = false;
 
+    // Decode CLIXML before buffering so sentinels (plain text, emitted by the
+    // host) and sentinel-adjacent user output stay in decoded space. The cap
+    // and the match buffer both operate on decoded text.
     const drain = async (which: 0 | 1) => {
       const reader = which === 0 ? entry.readerO : entry.readerE;
       const dec = which === 0 ? entry.decO : entry.decE;
+      const xml = which === 0 ? entry.xmlO : entry.xmlE;
       const re = which === 0 ? outRe : errRe;
       let buf = which === 0 ? entry.bufO : entry.bufE;
       let base = which === 0 ? entry.baseO : entry.baseE;
-      for (;;) {
-        const m = re.exec(buf);
-        if (m) return { match: m, buf, base };
-        const { done, value } = await reader.read();
-        if (done) return { eof: true as const, buf, base };
-        const text = dec.decode(value, { stream: true });
+
+      const ingest = (decoded: string) => {
+        if (decoded.length === 0) return;
         const absStart = base + buf.length;
         if (stored < OUTPUT_CAP_BYTES) {
-          const keep = Math.min(text.length, OUTPUT_CAP_BYTES - stored);
-          chunks.push({ stream: which, text: text.slice(0, keep), order: order++, bufStart: absStart });
+          const keep = Math.min(decoded.length, OUTPUT_CAP_BYTES - stored);
+          chunks.push({ stream: which, text: decoded.slice(0, keep), order: order++, bufStart: absStart });
           stored += keep;
-          if (keep < text.length) capped = true;
+          if (keep < decoded.length) capped = true;
         } else {
           capped = true;
           chunks.push({ stream: which, text: "", order: order++, bufStart: absStart });
         }
-        buf += text;
+        buf += decoded;
         if (buf.length > BUF_KEEP_CHARS) {
           const drop = buf.length - BUF_KEEP_CHARS;
           base += drop;
@@ -393,6 +462,18 @@ export function createPowerShellSessionPool(
         }
         if (which === 0) { entry.bufO = buf; entry.baseO = base; }
         else { entry.bufE = buf; entry.baseE = base; }
+      };
+
+      for (;;) {
+        const m = re.exec(buf);
+        if (m) return { match: m, buf, base };
+        const { done, value } = await reader.read();
+        if (done) {
+          // End of stream: flush decoder residual then held-back text.
+          ingest(xml.feed(dec.decode()) + xml.flush());
+          return { eof: true as const, buf, base };
+        }
+        ingest(xml.feed(dec.decode(value, { stream: true })));
       }
     };
 
@@ -451,7 +532,7 @@ export function createPowerShellSessionPool(
     termination: TerminationSignal
   ): Promise<SessionRunResult> => {
     const term = `__EP_CMD_${randomUUID().replace(/-/g, "")}__`;
-    const payload = `${term}\n${POWERSHELL_PROLOGUE}\n${command}\n${term}\n`;
+    const payload = `${term}\n${perFramePrologue}\n${command}\n${term}\n`;
 
     try {
       const stdin = entry.proc.stdin as unknown as StdinSink;

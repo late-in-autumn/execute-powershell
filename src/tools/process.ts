@@ -9,8 +9,11 @@ import path from "node:path";
  *
  * - `$ErrorActionPreference = 'Stop'` makes any PowerShell error terminating.
  * - `$PSNativeCommandUseErrorActionPreference = $true` (PowerShell 7.4+) makes
- *   native CLI non-zero exit codes throw as well, so the first failure halts
- *   the script and the process exits non-zero.
+ *   native CLI non-zero exit codes throw a
+ *   `System.Management.Automation.NativeCommandExitException`, so the first
+ *   failure halts the script; the wrappers (one-shot and persistent host)
+ *   catch it, print a plain-text message and exit/report with the native
+ *   exit code.
  * - Console input/output and `$OutputEncoding` are pinned to UTF-8 (no BOM) so
  *   internationalized text survives the round trip through pipes intact.
  * - UTF-8 hints are exported for native child processes (python, git, ...),
@@ -19,10 +22,12 @@ import path from "node:path";
  *   `LC_ALL` (the latter only on non-Windows) are forced per invocation.
  * - `$PSStyle.OutputRendering = 'PlainText'` strips ANSI sequences from
  *   rendered output.
+ * - `$ProgressPreference = 'SilentlyContinue'` keeps progress records out of
+ *   the non-interactive channel entirely.
  *
  * The prologue only ever sets session state; it contains no user input.
  */
-export const POWERSHELL_PROLOGUE = [
+export const POWERSHELL_PROLOGUE_BASE_LINES = [
   "$ErrorActionPreference = 'Stop'",
   "$PSNativeCommandUseErrorActionPreference = $true",
   "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)",
@@ -33,7 +38,16 @@ export const POWERSHELL_PROLOGUE = [
   "$env:LANG = 'C.UTF-8'",
   "if (-not $IsWindows) { $env:LC_ALL = 'C.UTF-8' }",
   "$PSStyle.OutputRendering = 'PlainText'",
-].join("\n");
+  "$ProgressPreference = 'SilentlyContinue'",
+] as string[];
+
+/** The fail-fast prologue (progress suppressed). */
+export function buildPowerShellPrologue(): string {
+  return POWERSHELL_PROLOGUE_BASE_LINES.join("\n");
+}
+
+/** The default prologue (progress suppressed). Kept as a constant for compatibility. */
+export const POWERSHELL_PROLOGUE = buildPowerShellPrologue();
 
 /**
  * Encodes script text for `pwsh -EncodedCommand`: Base64 of the UTF-16LE
@@ -172,6 +186,10 @@ export function buildPowerShellCommand(
   options: { extraArgs?: string[] } = {}
 ): string[] {
   const extra = options.extraArgs ?? [];
+  // Always Text: XML mode serializes *every* record as CLIXML and would
+  // discard the formatting pipeline's plain rendering. The plugin decodes
+  // CLIXML only as a safety net for children/other emitters.
+  const outputFormat = "Text";
   const encoded = [
     exePath,
     "-NoProfile",
@@ -179,6 +197,8 @@ export function buildPowerShellCommand(
     ...extra,
     "-ExecutionPolicy",
     "Bypass",
+    "-OutputFormat",
+    outputFormat,
     "-EncodedCommand",
     encodePowerShellScript(encodeTrustedScriptForArgv(wrapperScript)),
   ];
@@ -193,6 +213,8 @@ export function buildPowerShellCommand(
       ...extra,
       "-ExecutionPolicy",
       "Bypass",
+      "-OutputFormat",
+      outputFormat,
       "-File",
       scriptPath,
     ];

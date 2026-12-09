@@ -406,11 +406,15 @@ describe("PowerShellSessionPool", () => {
     expect(failure).not.toContain("[scriptblock]::Create");
     // execution happens only after the branch, via the validated AST
     // scriptblock, with Create confined to the else fallback
-    const exec = "if ($null -ne $cmdSb) { . $cmdSb } else { . ([scriptblock]::Create($text)) }";
+    const exec =
+      "$__epTarget = if ($null -ne $cmdSb) { $cmdSb } else { [scriptblock]::Create($text) }";
+    const invoke = ". $__epTarget";
     expect(SESSION_HOST_SCRIPT).toContain(exec);
+    expect(SESSION_HOST_SCRIPT).toContain(invoke);
     expect(
       SESSION_HOST_SCRIPT.indexOf("if ($failed -or $violations.Count -gt 0)")
     ).toBeLessThan(SESSION_HOST_SCRIPT.indexOf(exec));
+    expect(SESSION_HOST_SCRIPT.indexOf(exec)).toBeLessThan(SESSION_HOST_SCRIPT.indexOf(invoke));
     expect(exec.indexOf("[scriptblock]::Create($text)")).toBeGreaterThan(exec.indexOf("else"));
   });
 

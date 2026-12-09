@@ -14,17 +14,19 @@ describe("buildPowerShellCommand", () => {
     it("returns the exact expected sequence", () => {
       const argv = buildPowerShellCommand("/usr/bin/pwsh", "WRAPPER");
 
-      expect(argv).toHaveLength(7);
-      expect(argv.slice(0, 6)).toEqual([
+      expect(argv).toHaveLength(9);
+      expect(argv.slice(0, 8)).toEqual([
         "/usr/bin/pwsh",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
+        "-OutputFormat",
+        "Text",
         "-EncodedCommand",
       ]);
-      expect(typeof argv[6]).toBe("string");
-      expect(argv[6].length).toBeGreaterThan(0);
+      expect(typeof argv[8]).toBe("string");
+      expect(argv[8].length).toBeGreaterThan(0);
     });
 
     it("includes the hardening flags", () => {
@@ -39,8 +41,8 @@ describe("buildPowerShellCommand", () => {
     it("has fixed argv length regardless of the wrapper size", () => {
       const short = buildPowerShellCommand("/usr/bin/pwsh", "a");
       const long = buildPowerShellCommand("/usr/bin/pwsh", "x".repeat(5000));
-      expect(short).toHaveLength(7);
-      expect(long).toHaveLength(7);
+      expect(short).toHaveLength(9);
+      expect(long).toHaveLength(9);
     });
 
     it("works for a Windows pwsh path", () => {

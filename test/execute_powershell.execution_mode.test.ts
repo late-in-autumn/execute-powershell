@@ -47,12 +47,14 @@ describe("Execution-Mode Compliance", () => {
     expect(argv).toContain("-EncodedCommand");
     expect(argv).not.toContain("-Command");
     expect(argv[argv.length - 1]).not.toBe("-");
-    expect(argv.slice(0, 6)).toEqual([
+    expect(argv.slice(0, 8)).toEqual([
       "/usr/bin/pwsh",
       "-NoProfile",
       "-NonInteractive",
       "-ExecutionPolicy",
       "Bypass",
+      "-OutputFormat",
+      "Text",
       "-EncodedCommand",
     ]);
   });
@@ -113,16 +115,18 @@ describe("Execution-Mode Compliance", () => {
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[]; stdin: Uint8Array };
       const argv = callArg.cmd;
 
-      // the wrapper is fixed: six hardening flags + one Base64 payload
-      expect(argv.slice(0, 6)).toEqual([
+      // the wrapper is fixed: hardening flags + one Base64 payload
+      expect(argv.slice(0, 8)).toEqual([
         "/usr/bin/pwsh",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
+        "-OutputFormat",
+        "Text",
         "-EncodedCommand",
       ]);
-      expect(argv).toHaveLength(7);
+      expect(argv).toHaveLength(9);
       expect(decodeEncodedArg(argv)).toBe(WRAPPER);
       // the command round-trips on stdin verbatim
       expect(new TextDecoder().decode(callArg.stdin)).toBe(script);

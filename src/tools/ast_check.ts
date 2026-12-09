@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { POWERSHELL_PROLOGUE } from "./process.js";
+import { buildPowerShellPrologue } from "./process.js";
 
 /**
  * In-process AST pre-check — no extra spawn.
@@ -24,17 +24,24 @@ import { POWERSHELL_PROLOGUE } from "./process.js";
  * Verdict transport: on violation the wrapper writes a single line
  *   `<mark>AST_BLOCKED__<json>`
  * to stderr and exits with `AST_BLOCK_EXIT_CODE` (99) without executing
- * anything. `<mark>` is a random per-call value (`EP_AST_MARK`), so user output
- * cannot forge it: the wrapper deletes the variable from the environment and
- * clears its own copy before the user command is dot-sourced, and validation
- * always precedes execution. The TS side detects the marker in the combined
- * output and turns it into a blocked result. A validator crash is fail-closed:
+ * anything. `<mark>` is a random per-call value (`EP_AST_MARK`); in one-shot
+ * mode user output never sees it (separate process, scrubbed from the
+ * environment and the wrapper scope before the command is dot-sourced), and
+ * validation always precedes execution. A validator crash is fail-closed:
  * the catch block emits the same marker with a `check-failed` violation.
+ * In persistent mode, dot-sourced user code can read the frame terminator
+ * embedded in the marker (see below); a forged marker still cannot bypass
+ * the AST check, which runs before execution, so the failure mode is a
+ * spurious "blocked" verdict (fail closed), never unvalidated execution.
  *
  * The persistent-session host embeds the per-command frame terminator in every
- * sentinel line, so a command (which can read the session sentinel variable)
- * still cannot forge a frame boundary: it never sees the current terminator,
- * which travels only on stdin.
+ * sentinel line. That does NOT make the frame boundary unforgeable: user code
+ * runs dot-sourced in the host scope and can read `$__epSent` and `$term`, and
+ * print a matching sentinel line. The marker design only prevents *accidental*
+ * collisions; it is not a security boundary. A deliberately chosen command can
+ * poison its own frame and the start of the next one — the plugin defends
+ * against accidental damage by scripts (LLM mistakes), not against a hostile
+ * author; the AST pre-check is the actual barrier.
  *
  * Rules enforced (fail-closed):
  * - parse errors
@@ -573,11 +580,17 @@ function Invoke-EpAstValidation {
  * The wrapper is trusted code; the command arrives on stdin. When validation is
  * enabled and fails, the wrapper emits the blocked marker and exits 99 without
  * ever invoking the command scriptblock. The random mark is removed from the
- * environment and from the wrapper scope before user code is dot-sourced, so
- * user code cannot forge a blocked verdict.
+ * environment and from the wrapper scope before user code is dot-sourced, so a
+ * forged-looking blocked line is meaningless for anything that has not already
+ * been validated — in one-shot mode user output cannot influence the verdict
+ * (it runs in a separate process and never sees the mark); the worst a poisoned
+ * line achieves is an extra blocked-verdict report, never bypass of the check.
+ * In persistent mode, the embedded terminator is readable by dot-sourced user
+ * code, so a command can emit a sentinel-shaped line — the AST check still runs
+ * before execution and the frame only ever wraps an already-validated script.
  */
 export function composeOneShotWrapper(): string {
-  return `${POWERSHELL_PROLOGUE}
+  return `${buildPowerShellPrologue()}
 ${AST_VALIDATOR_PS}
 $__epMark = $env:${AST_MARK_ENV}
 $__epValidate = ($env:${AST_VALIDATE_ENV} -eq '1')
@@ -607,18 +620,55 @@ if ($__epValidate) {
     exit ${AST_BLOCK_EXIT_CODE}
   }
 }
-# The mark must not be readable by the dot-sourced user command.
+# The mark must not be readable by the user command.
 Remove-Variable __epMark -ErrorAction SilentlyContinue
+# Reset so a user command that ends without a native call reports 0 (never
+# inherits a stale value from the wrapper itself).
+$global:LASTEXITCODE = 0
 # Execute the scriptblock compiled from the very AST that was validated — no
 # re-parse of the raw command. Fall back to Create only when validation was
-# disabled (no AST was produced).
-if ($null -ne $__epSb) { . $__epSb } else { . ([scriptblock]::Create($__epCmd)) }
-if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
+# disabled (no AST was produced). Dot-sourced so $? and $global:LASTEXITCODE
+# reflect the user command's own last statement; the tail below references no
+# wrapper locals, so nothing can be shadowed. Fail-fast is active, so a native
+# non-zero exit or a terminating error throws here and is caught: native
+# failures report the real exit code, everything else reports 1. Without
+# fail-fast (user disabled it) the call returns normally and the tail decides.
+# Capture $? immediately after the call: any later statement would overwrite it.
+$__epTarget = if ($null -ne $__epSb) { $__epSb } else { [scriptblock]::Create($__epCmd) }
+$__epOk = $true
+try {
+  . $__epTarget
+  $__epOk = $?
+} catch {
+  $__epEx = $_.Exception
+  if ($__epEx -isnot [System.Management.Automation.NativeCommandExitException] -and $null -ne $__epEx.InnerException -and $__epEx.InnerException -is [System.Management.Automation.NativeCommandExitException]) {
+    $__epEx = $__epEx.InnerException
+  }
+  $__epMsg = [string]$__epEx.Message
+  if ($null -ne $_.ErrorDetails -and -not [string]::IsNullOrEmpty($_.ErrorDetails.Message) -and $_.ErrorDetails.Message -ne $__epMsg) {
+    $__epMsg = $__epMsg + [Environment]::NewLine + $_.ErrorDetails.Message
+  }
+  [Console]::Error.WriteLine($__epMsg)
+  $__epPos = $null
+  if ($null -ne $_.InvocationInfo) { $__epPos = $_.InvocationInfo.PositionMessage }
+  if (-not [string]::IsNullOrEmpty($__epPos)) { [Console]::Error.WriteLine($__epPos) }
+  [Console]::Error.Flush()
+  if ($__epEx -is [System.Management.Automation.NativeCommandExitException]) { exit $__epEx.ExitCode }
+  exit 1
+}
+# No terminating error: $? reflects the user command's own last statement
+# (pwsh -Command parity). $LASTEXITCODE is deliberately NOT consulted here:
+# it is not reset by successful cmdlets, so it would report stale native
+# failures from earlier in the script (stock -Command semantics convert a
+# failing last native command without fail-fast to 1; add an explicit
+# exit of $LASTEXITCODE in the command to preserve a specific code).
+if (-not $__epOk) { exit 1 }
+exit 0
 `;
 }
 
 let cachedWrapper: string | undefined;
-/** The one-shot wrapper, cached (it is a constant string). */
+/** The one-shot wrapper, constant and cached. */
 export function oneShotWrapper(): string {
   cachedWrapper ??= composeOneShotWrapper();
   return cachedWrapper;

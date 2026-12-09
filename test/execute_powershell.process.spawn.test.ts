@@ -47,15 +47,17 @@ describe("spawnPowerShell", () => {
       spawnPowerShell({ ...baseOptions(), exePath: "C:\\Program Files\\PowerShell\\7\\pwsh.exe" });
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      expect(callArg.cmd.slice(0, 6)).toEqual([
+      expect(callArg.cmd.slice(0, 8)).toEqual([
         "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
         "-NoProfile",
         "-NonInteractive",
         "-ExecutionPolicy",
         "Bypass",
+        "-OutputFormat",
+        "Text",
         "-EncodedCommand",
       ]);
-      expect(callArg.cmd).toHaveLength(7);
+      expect(callArg.cmd).toHaveLength(9);
     });
 
     it("argv payload decodes to exactly the trusted wrapper", () => {
@@ -123,11 +125,11 @@ describe("spawnPowerShell", () => {
       expect(decodeEncodedArg(callArg.cmd)).not.toContain("Invoke-MaliciousCommand");
     });
 
-    it("cmd array always has exactly 7 elements regardless of input", () => {
+    it("cmd array always has exactly 9 elements regardless of input", () => {
       spawnPowerShell({ ...baseOptions(), input: "x".repeat(5000) + "; Get-Process" });
 
       const callArg = spawnMock.mock.calls[0][0] as { cmd: string[] };
-      expect(callArg.cmd).toHaveLength(7);
+      expect(callArg.cmd).toHaveLength(9);
     });
 
     it("cmd ends with the Base64 encoded wrapper payload", () => {

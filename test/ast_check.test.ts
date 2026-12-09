@@ -51,12 +51,12 @@ describe("composeOneShotWrapper / oneShotWrapper", () => {
     expect(wrapper).toContain("OpenStandardInput()");
     // primary path: compile the validated AST once via GetScriptBlock()
     expect(wrapper).toContain("GetScriptBlock()");
-    expect(wrapper).toContain(". $__epSb");
+    expect(wrapper).toContain(". $__epTarget");
     // fallback path when validation is disabled
     expect(wrapper).toContain("[scriptblock]::Create($__epCmd)");
     // validation block appears before execution
     expect(wrapper.indexOf("Invoke-EpAstValidation $__epCmd")).toBeLessThan(
-      wrapper.indexOf(". $__epSb")
+      wrapper.indexOf(". $__epTarget")
     );
   });
 
@@ -65,7 +65,7 @@ describe("composeOneShotWrapper / oneShotWrapper", () => {
     expect(wrapper).toContain(AST_BLOCKED_TAG);
     expect(wrapper).toContain(`exit ${AST_BLOCK_EXIT_CODE}`);
     expect(wrapper.indexOf(AST_BLOCKED_TAG)).toBeLessThan(
-      wrapper.indexOf(". $__epSb")
+      wrapper.indexOf(". $__epTarget")
     );
   });
 
@@ -81,7 +81,7 @@ describe("composeOneShotWrapper / oneShotWrapper", () => {
     expect(failure).not.toContain("$__epSb");
     expect(failure).not.toContain("[scriptblock]::Create");
     // ... and it must precede the execution statement
-    const exec = "if ($null -ne $__epSb) { . $__epSb } else { . ([scriptblock]::Create($__epCmd)) }";
+    const exec = "$__epTarget = if ($null -ne $__epSb) { $__epSb } else { [scriptblock]::Create($__epCmd) }";
     expect(wrapper).toContain(exec);
     expect(wrapper.indexOf("if ($__epFailed -or $__epViolations.Count -gt 0)")).toBeLessThan(
       wrapper.indexOf(exec)
@@ -90,7 +90,7 @@ describe("composeOneShotWrapper / oneShotWrapper", () => {
 
   it("reaches [scriptblock]::Create only through the else branch, after the mark is scrubbed", () => {
     const wrapper = composeOneShotWrapper();
-    const exec = "if ($null -ne $__epSb) { . $__epSb } else { . ([scriptblock]::Create($__epCmd)) }";
+    const exec = "$__epTarget = if ($null -ne $__epSb) { $__epSb } else { [scriptblock]::Create($__epCmd) }";
     const at = wrapper.indexOf(exec);
     expect(at).toBeGreaterThanOrEqual(0);
     // Create appears only after the else keyword of the execution statement
