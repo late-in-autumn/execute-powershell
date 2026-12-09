@@ -34,6 +34,22 @@ function termination(timeoutMs = 0, aborted = false) {
 
 const AST_OPTS = { allowedRoots: [TEST_DIR], validate: true } as const;
 
+/** Returns the body of the balanced `{...}` block that follows `marker`. */
+function bracedBlock(text: string, marker: string): string {
+  const start = text.indexOf(marker);
+  if (start < 0) throw new Error("marker not found: " + marker);
+  const open = text.indexOf("{", start);
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}") {
+      depth--;
+      if (depth === 0) return text.slice(open + 1, i);
+    }
+  }
+  throw new Error("unbalanced braces after: " + marker);
+}
+
 describe("PowerShellSessionPool", () => {
   let restoreSpawn: (() => void) | undefined;
   let terminateSpy: ReturnType<typeof spyOn> | undefined;
@@ -376,6 +392,26 @@ describe("PowerShellSessionPool", () => {
     expect(SESSION_HOST_SCRIPT).toContain("OUT_END__:' + $term + ':'");
     expect(SESSION_HOST_SCRIPT).toContain("AST_BLOCKED__' + $__epJson");
     expect(SESSION_HOST_SCRIPT).toContain("& $__epValidator $text $curNow");
+  });
+
+  it("host script keeps the blocked verdict + continue inside the failure branch, which contains no execution path", () => {
+    const failure = bracedBlock(
+      SESSION_HOST_SCRIPT,
+      "if ($failed -or $violations.Count -gt 0)"
+    );
+    expect(failure).toContain("AST_BLOCKED__' + $__epJson");
+    expect(failure).toContain("continue");
+    // the failure branch must never reach a dot-source of user code
+    expect(failure).not.toContain("$cmdSb");
+    expect(failure).not.toContain("[scriptblock]::Create");
+    // execution happens only after the branch, via the validated AST
+    // scriptblock, with Create confined to the else fallback
+    const exec = "if ($null -ne $cmdSb) { . $cmdSb } else { . ([scriptblock]::Create($text)) }";
+    expect(SESSION_HOST_SCRIPT).toContain(exec);
+    expect(
+      SESSION_HOST_SCRIPT.indexOf("if ($failed -or $violations.Count -gt 0)")
+    ).toBeLessThan(SESSION_HOST_SCRIPT.indexOf(exec));
+    expect(exec.indexOf("[scriptblock]::Create($text)")).toBeGreaterThan(exec.indexOf("else"));
   });
 
   it("dispose() terminates all sessions", async () => {

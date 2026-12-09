@@ -54,7 +54,7 @@ The tool runs PowerShell 7 semantics only — no Bash syntax, no GNU flags, no U
 
 ### AST Pre-Check (zero extra spawns)
 
-Before any command runs, it is parsed **in the same `pwsh` process that will run it** with PowerShell's own parser (`[System.Management.Automation.Language.Parser]::ParseInput` — a pure parser that never evaluates the script), and only then executed via `[scriptblock]::Create($cmd).Invoke()`. There is no separate validation process: the only auxiliary spawn is the version probe, cached once per binary. This replaces fragile string-prefix matching, which aliases (`ri`, `del`, `iex`), multi-line scripts or variable indirection can bypass. The check fails closed and blocks:
+Before any command runs, it is parsed **in the same `pwsh` process that will run it** with PowerShell's own parser (`[System.Management.Automation.Language.Parser]::ParseInput` — a pure parser that never evaluates the script), and only then executed by compiling that very AST once via `$ast.GetScriptBlock()` and dot-sourcing it — the command text is never re-parsed, so the inspected tree is exactly what runs. There is no separate validation process: the only auxiliary spawn is the version probe, cached once per binary. This replaces fragile string-prefix matching, which aliases (`ri`, `del`, `iex`), multi-line scripts or variable indirection can bypass. The check fails closed and blocks:
 
 - parse errors;
 - case-insensitive assignment to read-only automatic variables (`$HOME`, `$PID`, `$Host`, `$Args`, `$Input`), including via `Set-Variable`/`Set-Item`/`New-Variable -Name`;

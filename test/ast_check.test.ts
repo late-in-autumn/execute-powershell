@@ -3,6 +3,9 @@ import { describe, it, expect } from "bun:test";
 import {
   AST_BLOCK_EXIT_CODE,
   AST_BLOCKED_TAG,
+  AST_CHECK_ENV_ROOTS,
+  AST_CHECK_ENV_WORKDIR,
+  AST_MARK_ENV,
   AST_VALIDATE_ENV,
   composeOneShotWrapper,
   extractAstBlocked,
@@ -10,9 +13,26 @@ import {
   newAstMark,
   oneShotWrapper,
 } from "../src/tools/ast_check.js";
-import { POWERSHELL_PROLOGUE } from "../src/tools/process.js";
+import { buildPowerShellCommand, POWERSHELL_PROLOGUE } from "../src/tools/process.js";
+import { resolvePowerShellExecutable } from "../src/tools/powershell_exe.js";
 import { parseMetadataFooter } from "../src/tools/metadata.js";
 import { createTestTool, TEST_DIR } from "./helpers/v2.js";
+
+/** Returns the body of the balanced `{...}` block that follows `marker`. */
+function bracedBlock(text: string, marker: string): string {
+  const start = text.indexOf(marker);
+  if (start < 0) throw new Error("marker not found: " + marker);
+  const open = text.indexOf("{", start);
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === "{") depth++;
+    else if (text[i] === "}") {
+      depth--;
+      if (depth === 0) return text.slice(open + 1, i);
+    }
+  }
+  throw new Error("unbalanced braces after: " + marker);
+}
 
 describe("composeOneShotWrapper / oneShotWrapper", () => {
   it("embeds the fail-fast prologue", () => {
@@ -29,10 +49,14 @@ describe("composeOneShotWrapper / oneShotWrapper", () => {
   it("reads the command from stdin and executes it via scriptblock only after validation", () => {
     const wrapper = composeOneShotWrapper();
     expect(wrapper).toContain("OpenStandardInput()");
+    // primary path: compile the validated AST once via GetScriptBlock()
+    expect(wrapper).toContain("GetScriptBlock()");
+    expect(wrapper).toContain(". $__epSb");
+    // fallback path when validation is disabled
     expect(wrapper).toContain("[scriptblock]::Create($__epCmd)");
     // validation block appears before execution
     expect(wrapper.indexOf("Invoke-EpAstValidation $__epCmd")).toBeLessThan(
-      wrapper.indexOf("[scriptblock]::Create($__epCmd)")
+      wrapper.indexOf(". $__epSb")
     );
   });
 
@@ -41,8 +65,40 @@ describe("composeOneShotWrapper / oneShotWrapper", () => {
     expect(wrapper).toContain(AST_BLOCKED_TAG);
     expect(wrapper).toContain(`exit ${AST_BLOCK_EXIT_CODE}`);
     expect(wrapper.indexOf(AST_BLOCKED_TAG)).toBeLessThan(
-      wrapper.indexOf("[scriptblock]::Create($__epCmd)")
+      wrapper.indexOf(". $__epSb")
     );
+  });
+
+  it("keeps the blocked marker and exit 99 strictly inside the failure branch, which contains no execution path", () => {
+    const wrapper = composeOneShotWrapper();
+    const failure = bracedBlock(
+      wrapper,
+      "if ($__epFailed -or $__epViolations.Count -gt 0)"
+    );
+    expect(failure).toContain(AST_BLOCKED_TAG);
+    expect(failure).toContain(`exit ${AST_BLOCK_EXIT_CODE}`);
+    // the failure branch must never fall through to an execution path
+    expect(failure).not.toContain("$__epSb");
+    expect(failure).not.toContain("[scriptblock]::Create");
+    // ... and it must precede the execution statement
+    const exec = "if ($null -ne $__epSb) { . $__epSb } else { . ([scriptblock]::Create($__epCmd)) }";
+    expect(wrapper).toContain(exec);
+    expect(wrapper.indexOf("if ($__epFailed -or $__epViolations.Count -gt 0)")).toBeLessThan(
+      wrapper.indexOf(exec)
+    );
+  });
+
+  it("reaches [scriptblock]::Create only through the else branch, after the mark is scrubbed", () => {
+    const wrapper = composeOneShotWrapper();
+    const exec = "if ($null -ne $__epSb) { . $__epSb } else { . ([scriptblock]::Create($__epCmd)) }";
+    const at = wrapper.indexOf(exec);
+    expect(at).toBeGreaterThanOrEqual(0);
+    // Create appears only after the else keyword of the execution statement
+    expect(exec.indexOf("[scriptblock]::Create($__epCmd)")).toBeGreaterThan(exec.indexOf("else"));
+    // $__epSb starts null, so the fallback is taken when validation is disabled
+    expect(wrapper.indexOf("$__epSb = $null")).toBeLessThan(wrapper.indexOf("if ($__epValidate)"));
+    // the mark is removed before any user code is dot-sourced
+    expect(wrapper.indexOf("Remove-Variable __epMark")).toBeLessThan(at);
   });
 
   it("is fail-closed when the validator itself throws", () => {
@@ -307,5 +363,62 @@ describeWin("in-process AST pre-check with real pwsh (end-to-end via the tool)",
     );
     expect(result.content).not.toContain("blocked by the AST pre-check");
     expect(result.metadata.exitCode).toBe(0);
+  }, 60000);
+
+  // Direct wrapper-level checks (bypassing the tool): the raw wrapper process
+  // itself must exit 99 on a violation without executing, run clean commands
+  // via the validated-AST scriptblock, and fall back to Create when validation
+  // is disabled.
+  async function runRawWrapper(command: string, validate: boolean) {
+    const exe = resolvePowerShellExecutable({});
+    const mark = newAstMark();
+    const proc = Bun.spawn({
+      cmd: buildPowerShellCommand(exe.path, oneShotWrapper()),
+      stdin: new TextEncoder().encode(command),
+      cwd: process.cwd(),
+      stdout: "pipe",
+      stderr: "pipe",
+      windowsHide: true,
+      env: {
+        ...process.env,
+        [AST_MARK_ENV]: mark,
+        [AST_VALIDATE_ENV]: validate ? "1" : "0",
+        [AST_CHECK_ENV_WORKDIR]: process.cwd(),
+        [AST_CHECK_ENV_ROOTS]: JSON.stringify([process.cwd()]),
+      },
+    });
+    const [exitCode, stdout, stderr] = await Promise.all([
+      proc.exited,
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+    ]);
+    return { exitCode, stdout, stderr, mark };
+  }
+
+  it("raw wrapper exits 99 with the marked verdict and never executes a violating command", async () => {
+    const marker = "ep-direct-blocked-marker.txt";
+    const { exitCode, stdout, stderr, mark } = await runRawWrapper(
+      `New-Item -Path .\\${marker} -ItemType File -Force | Out-Null; $PID = 1`,
+      true
+    );
+    expect(exitCode).toBe(AST_BLOCK_EXIT_CODE);
+    expect(stderr).toContain(mark + AST_BLOCKED_TAG);
+    expect(stderr).toContain("readonly-variable");
+    expect(stdout).not.toContain(AST_BLOCKED_TAG);
+    const { existsSync, rmSync } = await import("node:fs");
+    expect(existsSync(`${process.cwd()}\\${marker}`)).toBe(false);
+    void rmSync;
+  }, 60000);
+
+  it("raw wrapper executes a clean command via the validated-AST scriptblock", async () => {
+    const { exitCode, stdout } = await runRawWrapper("Write-Output 'direct-ok'", true);
+    expect(stdout).toContain("direct-ok");
+    expect(exitCode).toBe(0);
+  }, 60000);
+
+  it("raw wrapper still runs via the Create fallback when validation is disabled", async () => {
+    const { exitCode, stdout } = await runRawWrapper("Write-Output 'fallback-ok'", false);
+    expect(stdout).toContain("fallback-ok");
+    expect(exitCode).toBe(0);
   }, 60000);
 });

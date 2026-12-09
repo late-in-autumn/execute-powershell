@@ -8,7 +8,9 @@ import { POWERSHELL_PROLOGUE } from "./process.js";
  * once per tool call via `-EncodedCommand`) reads the agent's raw command from
  * stdin and runs it through PowerShell's own parser
  * (`[System.Management.Automation.Language.Parser]::ParseInput`) before
- * executing it with `[scriptblock]::Create($cmd).Invoke()`.
+ * executing it: the validated `ScriptBlockAst` is compiled once with
+ * `$ast.GetScriptBlock()` and dot-sourced, so the inspected tree is exactly
+ * what runs — no second parse of the raw command text.
  *
  * `ParseInput` only lexes/parses into a syntax tree — it never evaluates — so
  * untrusted code cannot run when validation fails. The same wrapper is embedded
@@ -168,6 +170,8 @@ function Invoke-EpAstValidation {
     vars = @{}
     eapSuppress = $false
     locStack = [System.Collections.Generic.Stack[string]]::new()
+    topAst = $null
+    topErrors = $null
   }
   try { $state.home = [System.IO.Path]::GetFullPath($HOME) } catch { }
   if (-not [string]::IsNullOrWhiteSpace($startDir)) {
@@ -291,6 +295,9 @@ function Invoke-EpAstValidation {
     foreach ($e in $parseErrors) {
       & $addViolation 'parse-error' $e.Message $e
     }
+    # Capture the top-level AST so the caller can compile the very tree that
+    # was inspected via GetScriptBlock() instead of re-parsing the raw text.
+    if ($depth -eq 0) { $state.topAst = $ast; $state.topErrors = $parseErrors }
 
     # Pre-pass: assignments — read-only vars, constant-string variable tracking,
     # and ErrorActionPreference suppression.
@@ -547,7 +554,14 @@ function Invoke-EpAstValidation {
   }
 
   & $scan $scriptText 0
-  return $violations.ToArray()
+  # Compile the validated top-level AST once; skip compilation when the parse
+  # produced errors (those are already reported as violations and the caller
+  # blocks before executing anything).
+  $sb = $null
+  if ($null -ne $state.topAst -and $null -ne $state.topErrors -and $state.topErrors.Count -eq 0) {
+    try { $sb = $state.topAst.GetScriptBlock() } catch { $sb = $null }
+  }
+  return [pscustomobject]@{ violations = $violations.ToArray(); scriptBlock = $sb }
 }
 `;
 
@@ -578,10 +592,15 @@ Remove-Item Env:${AST_VALIDATE_ENV} -ErrorAction SilentlyContinue
 Remove-Item Env:${AST_CHECK_ENV_WORKDIR} -ErrorAction SilentlyContinue
 Remove-Item Env:${AST_CHECK_ENV_ROOTS} -ErrorAction SilentlyContinue
 $__epCmd = (New-Object System.IO.StreamReader([Console]::OpenStandardInput(), [System.Text.UTF8Encoding]::new($false))).ReadToEnd()
+$__epSb = $null
 if ($__epValidate) {
   $__epFailed = $false
   $__epViolations = @()
-  try { $__epViolations = @(Invoke-EpAstValidation $__epCmd $__epWorkdir $__epRoots $__epAliasesJson) } catch { $__epFailed = $true; $__epViolations = @([pscustomobject]@{ kind = 'check-failed'; message = 'AST validator error: ' + $_.ToString() }) }
+  try {
+    $__epResult = Invoke-EpAstValidation $__epCmd $__epWorkdir $__epRoots $__epAliasesJson
+    $__epViolations = @($__epResult.violations)
+    $__epSb = $__epResult.scriptBlock
+  } catch { $__epFailed = $true; $__epViolations = @([pscustomobject]@{ kind = 'check-failed'; message = 'AST validator error: ' + $_.ToString() }) }
   if ($__epFailed -or $__epViolations.Count -gt 0) {
     $__epJson = ConvertTo-Json -InputObject ([pscustomobject]@{ ok = $false; violations = $__epViolations }) -Compress -Depth 6
     [Console]::Error.WriteLine($__epMark + '${AST_BLOCKED_TAG}' + $__epJson)
@@ -590,7 +609,10 @@ if ($__epValidate) {
 }
 # The mark must not be readable by the dot-sourced user command.
 Remove-Variable __epMark -ErrorAction SilentlyContinue
-. ([scriptblock]::Create($__epCmd))
+# Execute the scriptblock compiled from the very AST that was validated — no
+# re-parse of the raw command. Fall back to Create only when validation was
+# disabled (no AST was produced).
+if ($null -ne $__epSb) { . $__epSb } else { . ([scriptblock]::Create($__epCmd)) }
 if ($null -ne $LASTEXITCODE) { exit $LASTEXITCODE }
 `;
 }

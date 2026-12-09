@@ -131,8 +131,13 @@ while ($true) {
   if ([string]::IsNullOrEmpty($curNow)) { $curNow = $__epWorkdir }
   $failed = $false
   $violations = @()
+  $cmdSb = $null
   if ($__epValidate) {
-    try { $violations = @(& $__epValidator $text $curNow $__epRoots $__epAliases) } catch { $failed = $true; $violations = @([pscustomobject]@{ kind = 'check-failed'; message = 'AST validator error: ' + $_.ToString() }) }
+    try {
+      $__epResult = & $__epValidator $text $curNow $__epRoots $__epAliases
+      $violations = @($__epResult.violations)
+      $cmdSb = $__epResult.scriptBlock
+    } catch { $failed = $true; $violations = @([pscustomobject]@{ kind = 'check-failed'; message = 'AST validator error: ' + $_.ToString() }) }
   }
   if ($failed -or $violations.Count -gt 0) {
     $__epJson = & $__epConvertToJson -InputObject ([pscustomobject]@{ ok = $false; violations = $violations }) -Compress -Depth 6
@@ -142,7 +147,11 @@ while ($true) {
     continue
   }
   $global:LASTEXITCODE = 0
-  try { . ([scriptblock]::Create($text)) } catch { $failed = $true; [Console]::Error.WriteLine('CAUGHT: ' + $_.ToString()) }
+  # Dot-source (keeps session state persistent across commands) the scriptblock
+  # compiled from the validated AST; Create fallback only when validation is off.
+  try {
+    if ($null -ne $cmdSb) { . $cmdSb } else { . ([scriptblock]::Create($text)) }
+  } catch { $failed = $true; [Console]::Error.WriteLine('CAUGHT: ' + $_.ToString()) }
   $c = $LASTEXITCODE
   if ($failed -and $c -eq 0) { $c = 1 }
   [Console]::Out.WriteLine($__epSent + 'OUT_END__:' + $term + ':' + $c)
