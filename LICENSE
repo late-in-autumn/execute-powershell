@@ -1,6 +1,12 @@
 MIT License
 
-Copyright (c) 2026 ORDIS Co., Ltd.
+Copyright (c) 2026 ORDIS Co., Ltd. (original work — @ordis_co_th/execute-powershell)
+
+This repository is an independently maintained fork of the original work
+(https://github.com/late-in-autumn/execute-powershell), ported and hardened
+for OpenCode V2. The original copyright notice above is retained as required
+by the MIT license; the fork's own changes are
+Copyright (c) 2026 late-in-autumn.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

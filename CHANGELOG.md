@@ -1,8 +1,11 @@
 # Changelog
 
-All notable changes to `@ordis_co_th/execute-powershell` are documented in this file.
+All notable changes to this fork of `@ordis_co_th/execute-powershell` (original work © 2026 ORDIS Co., Ltd., MIT) are documented in this file.
 
 ## [Unreleased]
+
+### Changed
+- **Fork notice:** this repository is an independently maintained fork of the original `@ordis_co_th/execute-powershell` plugin by ORDIS Co., Ltd. (`https://github.com/late-in-autumn/execute-powershell`), ported and hardened for OpenCode V2. The original authors are credited here and in `LICENSE`/`README.md`. The fork continues the original's version line from `1.0.5` and is published on npm as **`@late-in-autumn/execute-powershell`** (scope derived from the GitHub repo owner); the next release is **`1.1.0`** (minor bump — backwards-compatible changes only). Register it in `opencode.json` as `"plugin": ["@late-in-autumn/execute-powershell@1.1.0"]`.
 
 ### Security
 - **AST pre-check substantially hardened (fail-closed).** The in-process validator now resolves destructive-command paths against the *live tracked location* (spawn workdir updated by constant `Set-Location`/`cd`/`pushd` in the script; in persistent mode the live `$PWD` is passed per command), so `Set-Location C:\Windows; Remove-Item .\x` is blocked. `~` maps to the real `$HOME`, drive-relative `C:file` is treated fail-safe, non-filesystem provider paths (`HKLM:\...`) are flagged, and junctions/symlinks are resolved best-effort via .NET `LinkTarget`. It also blocks: disk-level cmdlets (`Format-Volume`, `Clear-Disk`, `Initialize-Disk`, ...) unconditionally; same-script `Set-Alias` and `$c = 'Remove-Item'; & $c ...` indirection; `Invoke-Expression` of non-constant strings (constant payloads are scanned recursively); external shells (`cmd`/`bash`/`wsl`/`powershell`/`pwsh`) running destructive verbs against out-of-boundary paths; direct .NET `[System.IO.File|Directory]::Delete(...)`; `Set-Variable`/`Set-Item` targeting read-only automatic variables; all `-ErrorAction` spellings (`-ErrorA`, `-ea 0`, unresolvable values) and `$ErrorActionPreference` suppression; and unresolvable destructive path arguments (`destructive-unresolvable-path`).

@@ -2,16 +2,20 @@
 
 An OpenCode plugin that provides PowerShell script execution capabilities with built-in safety controls and permission management.
 
+> **Fork notice.** This repository is an **independently maintained fork** of the original [`@ordis_co_th/execute-powershell`](https://www.npmjs.com/package/@ordis_co_th/execute-powershell) plugin by **ORDIS Co., Ltd.**, ported and hardened for **OpenCode V2**. Credit goes to the original authors — the original work is © ORDIS Co., Ltd. under the MIT license (see `LICENSE` and `CHANGELOG.md`), and the original package remains available on npm under its original scope.
+>
+> **Versioning.** This fork continues the original's version line from `1.0.5`. The changes in this fork (OpenCode V2 port, AST pre-check hardening, persistent sessions) are backwards-compatible, so the next release is planned as a **minor bump: `1.1.0`**. This fork is published on npm as **`@late-in-autumn/execute-powershell`** (scope derived from the GitHub repo owner) — register it with that name below. The original package remains available as `@ordis_co_th/execute-powershell`.
+
 ## Usage
 
 ### Register in `opencode.json`
 
-Add the plugin to your OpenCode configuration. OpenCode expects the `plugin` key (singular) with a string array:
+Add the plugin to your OpenCode configuration. OpenCode expects the `plugins` key with a string array. Use this fork's package name, `@late-in-autumn/execute-powershell` (if you installed the original package instead, use `@ordis_co_th/execute-powershell`):
 
 ```json
 {
   "plugins": [
-    "@ordis_co_th/execute-powershell@1.0.5"
+    "@late-in-autumn/execute-powershell@1.1.0"
   ]
 }
 ```
@@ -28,7 +32,7 @@ The override exists for setups where `pwsh` is not on `PATH`, e.g. the Windows S
 
 ```json
 {
-  "plugins": ["@ordis_co_th/execute-powershell@1.0.5"],
+  "plugins": ["@late-in-autumn/execute-powershell@1.1.0"],
   "options": {
     "execute-powershell": {
       "powershellPath": "C:\\Users\\you\\AppData\\Local\\Microsoft\\WindowsApps\\pwsh.exe"
@@ -147,7 +151,7 @@ Metadata fields:
 
 ```json
 {
-  "plugins": ["@ordis_co_th/execute-powershell@1.0.5"],
+  "plugins": ["@late-in-autumn/execute-powershell@1.1.0"],
   "options": {
     "execute-powershell": {
       "powershellPath": "C:\\path\\to\\pwsh.exe",
